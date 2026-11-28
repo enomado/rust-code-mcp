@@ -1144,12 +1144,20 @@ pub const OOM_SCORE_ADJ_ENV: &str = "RMC_OOM_SCORE_ADJ";
 /// relays of 5–44 MB ranked first and were killed one by one while the 7 GB
 /// daemon kept growing.
 ///
-/// 500 puts the daemon above any relay (200 is the most a relay inherits from
-/// a systemd user manager) whatever its size, and above processes of the same base value up to 300 ‰
-/// of the machine larger than itself (18 GB on 61 GB): a link step that big
-/// still outranks a small daemon, which would free nothing. Below 1000 so the
-/// kernel still prefers the larger of two victims when both are ours.
-const DEFAULT_OOM_SCORE_ADJ: u64 = 500;
+/// 250 puts the daemon above any relay (200 is the most a relay inherits from
+/// a systemd user manager) whatever its size — and no higher than that needs.
+///
+/// It was 500 until the acceptance day of 2026-11-27: earlyoom's `--prefer`
+/// adds 300 to the score of the daemon (the relays get it too, so it cancels
+/// between them), and on top of 500 that made the daemon the first victim
+/// before any process of base 200 less than 750 ‰ of the machine larger than
+/// itself. At 13:21 UTC a runaway test binary of 53 GB (808 ‰ with its swap)
+/// was taking the machine down; earlyoom killed the 8.7 GB daemon first
+/// (1374 against 1346), which freed little, and the runaway 8 s later. At 250
+/// the margin under `--prefer` is 500 ‰ (32 GB) and the runaway goes first;
+/// without `--prefer` it is 50 ‰ (3 GB). Below 1000 so the kernel still
+/// prefers the larger of two victims when both are ours.
+const DEFAULT_OOM_SCORE_ADJ: u64 = 250;
 
 /// The kernel's ceiling for `oom_score_adj`.
 const OOM_SCORE_ADJ_MAX: i32 = 1000;
@@ -2050,7 +2058,7 @@ pub async fn run_daemon(
     // with no room for it.
     let gate = rmc_server::semantic::load_gate::GateConfig::for_daemon(limits.min_available_mb);
     tracing::info!(
-        "load admission: a project load starts only when its peak measured at its last load, \
+        "load admission: a project load starts only when the largest peak of its recent loads, \
          plus the loads in flight, fits above the {} MB floor; prices in {}",
         limits.min_available_mb,
         gate.prices_dir.display(),
@@ -3068,11 +3076,11 @@ mod watchdog_tests {
     fn oom_adj_decision_table() {
         const DEFAULT: u64 = DEFAULT_OOM_SCORE_ADJ;
         let table: [(&str, i32, u64, Option<i32>); 9] = [
-            ("editor session, default floor", 0, DEFAULT, Some(500)),
-            ("user unit, default floor", 200, DEFAULT, Some(500)),
-            ("already at the floor", 500, DEFAULT, None),
+            ("editor session, default floor", 0, DEFAULT, Some(250)),
+            ("user unit, default floor", 200, DEFAULT, Some(250)),
+            ("already at the floor", 250, DEFAULT, None),
             ("someone set it higher", 800, DEFAULT, None),
-            ("protected parent is raised too", -500, DEFAULT, Some(500)),
+            ("protected parent is raised too", -500, DEFAULT, Some(250)),
             ("disabled", 0, 0, None),
             ("disabled under a negative value", -500, 0, None),
             ("floor past the kernel ceiling", 200, 5000, Some(1000)),
@@ -3107,6 +3115,32 @@ mod watchdog_tests {
         }
         // Without the raise the night repeats: the measured case ranks the relays first.
         assert!(score(7_300, 0) < relay, "the night's order is lost");
+    }
+
+    /// The other side of the floor, as earlyoom ranks with `--prefer`: the
+    /// kernel's score plus 300 for a matching name (the daemon). 2026-11-27
+    /// 13:21 UTC, 79 814 MiB of RAM and swap: an 8697 MiB daemon (109 ‰) and a
+    /// runaway test binary at 200 with 53 297 MiB of RSS plus its swap
+    /// (819 ‰, read back from the score earlyoom logged for it). The runaway
+    /// must go first; at the old floor of 500 the daemon did (logged 1374
+    /// against 1346).
+    #[test]
+    fn a_runaway_far_larger_than_the_daemon_goes_first_even_under_prefer() {
+        const PREFER: i64 = 300;
+        let score = |permille: i64, adj: i32| (1000 + permille + i64::from(adj)) * 2 / 3;
+        let adj = oom_adj_to_set(200, DEFAULT_OOM_SCORE_ADJ).unwrap_or(200);
+        let daemon = score(109, adj) + PREFER;
+        let runaway = score(819, 200);
+        assert!(
+            runaway > daemon,
+            "the 53 GB runaway scores {runaway}, the 8.7 GB daemon {daemon}"
+        );
+        // The formula against what earlyoom logged at the old floor (the
+        // daemon's page tables are not in its RSS: a point or two).
+        assert!((score(109, 500) + PREFER - 1374).abs() <= 3);
+        assert_eq!(runaway, 1346);
+        // The relays still come after the daemon: the floor above stays.
+        assert!(score(0, adj) > score(1, 200));
     }
 
     /// Machine readings of the census → pressed or not. The floor is the
