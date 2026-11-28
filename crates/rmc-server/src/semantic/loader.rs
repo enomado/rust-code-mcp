@@ -358,6 +358,10 @@ fn load_unprimed(
         &mut db,
         &parse_query_lru_capacities(std::env::var(QUERY_LRU_CAPS_ENV).ok().as_deref())?,
     )?;
+    apply_forget_evicted(
+        &mut db,
+        &parse_forget_evicted(std::env::var(FORGET_EVICTED_ENV).ok().as_deref()),
+    )?;
     if let Some(store) = file_text_store()? {
         db.set_file_text_store(store);
     }
@@ -421,6 +425,47 @@ fn apply_query_lru_capacities(db: &mut RootDatabase, capacities: &[(String, usiz
             );
         }
         tracing::info!("LRU capacity of `{name}` set to {capacity} ({QUERY_LRU_CAPS_ENV})");
+    }
+    Ok(())
+}
+
+/// Queries whose LRU eviction drops the whole memo, dependency edges included,
+/// instead of leaving a value-less shell (salsa fork,
+/// `set_forget_evicted_memos_by_name`): `RMC_FORGET_EVICTED=name,name`; empty
+/// turns it off for all, unset is [`DEFAULT_FORGET_EVICTED`]. Names as for
+/// [`QUERY_LRU_CAPS_ENV`].
+pub(crate) const FORGET_EVICTED_ENV: &str = "RMC_FORGET_EVICTED";
+
+/// Type inference of bodies: the builder of the table of uses infers every body
+/// of the workspace, and LRU keeps 2024 values, so on a large workspace ≈ 110
+/// thousand shells of ≈ 2.4 KB stay — 0.27 GB, almost all edges — for a few
+/// thousand dependents (`rpit_hidden_types`, MIR bodies, const evaluation),
+/// which re-execute instead of validating by those edges after an edit.
+pub(crate) const DEFAULT_FORGET_EVICTED: &[&str] = &["InferenceResult < 'db >::for_body_"];
+
+fn parse_forget_evicted(value: Option<&str>) -> Vec<String> {
+    match value {
+        None => DEFAULT_FORGET_EVICTED.iter().map(|name| (*name).to_owned()).collect(),
+        Some(value) => value
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    }
+}
+
+/// A name that matches no query with an LRU is an error, as for the capacities:
+/// a probe under a misspelt name would measure shells and call it forgetting.
+fn apply_forget_evicted(db: &mut RootDatabase, names: &[String]) -> Result<()> {
+    for name in names {
+        if salsa::Database::set_forget_evicted_memos_by_name(db, name, true) == 0 {
+            anyhow::bail!(
+                "{FORGET_EVICTED_ENV}: no query named `{name}` has an LRU; names with one are {:?}",
+                salsa::Database::lru_capacity_names(db)
+            );
+        }
+        tracing::info!("LRU eviction of `{name}` drops the whole memo ({FORGET_EVICTED_ENV})");
     }
     Ok(())
 }
@@ -848,6 +893,28 @@ mod tests {
             error.to_string().contains("MacroCallId::macro_arg_"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn forgetting_evicted_memos_is_on_for_inference_unless_switched_off() {
+        use super::{
+            DEFAULT_FORGET_EVICTED, FORGET_EVICTED_ENV, apply_forget_evicted, parse_forget_evicted,
+        };
+        assert_eq!(parse_forget_evicted(None), DEFAULT_FORGET_EVICTED);
+        assert!(parse_forget_evicted(Some("")).is_empty());
+        assert_eq!(
+            parse_forget_evicted(Some(" MacroCallId::macro_arg_ ,")),
+            ["MacroCallId::macro_arg_"]
+        );
+
+        let mut db = ra_ap_ide_db::RootDatabase::new(None);
+        // The default must name a query that has an LRU in the fork, or every
+        // load would fail; a name without one is refused, not ignored.
+        apply_forget_evicted(&mut db, &parse_forget_evicted(None))
+            .expect("inference carries an LRU in the fork");
+        let error = apply_forget_evicted(&mut db, &["InferenceResult < 'db >::for_body".to_owned()])
+            .expect_err("without salsa's trailing `_` the name matches nothing");
+        assert!(error.to_string().contains(FORGET_EVICTED_ENV), "{error}");
     }
 
     /// Probe, not a test: where one fixture load spends its time. Prints

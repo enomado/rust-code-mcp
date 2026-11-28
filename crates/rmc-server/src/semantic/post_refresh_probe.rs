@@ -44,6 +44,16 @@
 //! RMC_POST_REFRESH_QUERIES=def:load_project,refs:undo_to_position \
 //!   cargo test --release -p rmc-server --lib -- --ignored --nocapture post_refresh_cost
 //! ```
+//!
+//! `RMC_POST_REFRESH_SWEEP_THREADS=N` first runs the builder of the table of
+//! uses to the end (every body inferred, as in a daemon after its first hour);
+//! the inference rows of the portrait are printed after the sweep and at the end.
+//! With it, `RMC_FORGET_EVICTED=` (empty) against unset is the A/B of plan item
+//! `infer-shell-drop` (2026-11-28, same workspace, 3 commits x 4 edits, 6
+//! threads): inference memos 113 106 -> 2 024, their metadata 245 -> 5 MiB,
+//! salsa of the project 2153 -> 1911 MiB; the first query after an edit
+//! `refs` 7.26 -> 7.16 s and 3.81 -> 3.30 s, the symbol index 3.61 -> 3.61 s
+//! (means of 12), every answer the same.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -252,7 +262,11 @@ fn post_refresh_cost() {
 
     probe.ask("cold");
     probe.ask("warm");
+    if let Ok(threads) = std::env::var("RMC_POST_REFRESH_SWEEP_THREADS") {
+        probe.sweep_the_builder(threads.parse().expect("a thread count"));
+    }
     probe.collect_garbage("gc");
+    probe.print_inference("after gc");
     probe.ask("after gc");
     probe.ask("warm");
 
@@ -272,6 +286,52 @@ fn post_refresh_cost() {
         probe.collect_garbage(&format!("{short} redo"));
         probe.ask(&format!("{short} redo + gc"));
         probe.ask("warm");
+    }
+    probe.print_inference("end");
+}
+
+impl Probe {
+    /// Runs the builder of the table of uses until it has nothing left, as a
+    /// daemon does in its first hour: it infers every body of the workspace,
+    /// which is the state where evicted inference memos number in the hundred
+    /// thousand (plan item `infer-shell-drop`). Without it the probe measures
+    /// a database that has inferred a few thousand bodies.
+    fn sweep_the_builder(&self, threads: usize) {
+        let at = Instant::now();
+        let mut batches = 0usize;
+        loop {
+            match self.service.build_uses_batch(threads, 64) {
+                UsesBatch::Built { .. } => batches += 1,
+                UsesBatch::Busy => std::thread::sleep(Duration::from_millis(5)),
+                UsesBatch::Idle => break,
+            }
+        }
+        println!(
+            "| sweep | builder | {batches} batches, {threads} threads | {:.1} s | | | {} MiB |",
+            at.elapsed().as_secs_f64(),
+            rss_mib()
+        );
+    }
+
+    /// The inference row of the portrait: how many memos (live and shells) and
+    /// their bytes.
+    fn print_inference(&self, step: &str) {
+        let report = self.service.memory_breakdown(&self.root, 0).expect("loaded");
+        let mut salsa = 0usize;
+        for row in &report.rows {
+            salsa += row.stack_bytes + row.metadata_bytes + row.heap_bytes.unwrap_or(0);
+            if row.name.starts_with("InferenceResult") || row.name == "rpit_hidden_types" {
+                println!(
+                    "| {step} | memory | {} | {} memos | stack {} KiB, metadata {} KiB, heap {} KiB | | |",
+                    row.name,
+                    row.count,
+                    row.stack_bytes / 1024,
+                    row.metadata_bytes / 1024,
+                    row.heap_bytes.unwrap_or(0) / 1024,
+                );
+            }
+        }
+        println!("| {step} | memory | salsa of the project | {} MiB | | | {} MiB |", salsa >> 20, rss_mib());
     }
 }
 
