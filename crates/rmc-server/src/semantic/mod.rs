@@ -1,5 +1,9 @@
 //! Semantic code analysis using rust-analyzer
 
+/// A collection without a revision bump leaves nothing dangling (plan item
+/// `gc-segfault`): load → query → collect → the same query.
+#[cfg(test)]
+mod gc_soundness;
 pub mod load_gate;
 mod loader;
 /// Pricing an LRU capacity at both ends — bytes handed back against the time the
@@ -2407,6 +2411,20 @@ impl SemanticService {
     /// took p50 5.2 s, after a refresh alone p50 2.3 s. Here no query is in
     /// flight (the gate below), so the eviction cancels nothing and the bump
     /// buys nothing — the reasoning of [`evict_when_idle`].
+    ///
+    /// # What the bump did that still has to happen (plan item `gc-segfault`)
+    ///
+    /// The bump was also the only thing that dropped the trait solver's
+    /// per-thread cache (`hir_ty`'s `tls_cache`, keyed by nonce and revision),
+    /// whose types carry no refcount: the sweep freed them and the next solve
+    /// on the same thread read them — SIGSEGV in
+    /// `instantiate_and_apply_query_response`, on a single-threaded probe of a
+    /// ~9000-file workspace. The fork now moves a global GC epoch inside
+    /// `collect_ty_garbage` that every thread's cache is keyed by as well
+    /// (oracle: `gc_soundness`). Cost: none for a served call — each runs on a
+    /// thread of its own (`deep_stack::spawn_gated`), whose cache starts empty
+    /// anyway; a long-lived thread (a rayon worker) refills its cache once per
+    /// collection, and no memo is re-verified.
     ///
     /// # Why calling it with several hosts loaded is sound
     ///
