@@ -878,17 +878,38 @@ const SWAP_SEVERE_USED_PCT: u64 = 90;
 /// waiting five minutes is waiting for earlyoom.
 const SEVERE_UNLOAD_COOLDOWN: Duration = Duration::from_secs(60);
 
+/// A memory stall counts as pressure only while less than this many floors
+/// are available (19 GB of the 6.3 GB floor on a 63 GB machine).
+///
+/// # Why a stall alone is not enough (2026-11-29)
+///
+/// Two days of daemon logs on a desktop without swap held 40 transitions to
+/// `Strained`/`Severe`. Every one that was thrash — the census night, the
+/// 2026-11-27 13:21–13:30 runaway test binary, 17:55, 20:04 — read at most
+/// 17.9 GB available. Half of them read 20–57 GB available: stalls of a
+/// machine with a third of its memory free are page-cache refaults and
+/// reclaim behind some other cgroup's limit, not a shortage this daemon's
+/// heap could relieve. Unloading there gave back 0.4, 8 and 11 MB
+/// (2026-11-28 15:32, 21:11, 22:20) and cost the next question a reload of
+/// the workspace (168 s at 22:20), and the same reading made relays hold back
+/// spawning a daemon for up to two minutes. Twice the floor would cut the
+/// real 13:24 and 20:04 readings (15.8 and 17.9 GB); thrice keeps them.
+const STALL_COUNTS_UNDER_FLOORS: u64 = 3;
+
 /// The level of pressure in one reading. `floor_mb` is the machine floor
 /// ([`WatchdogLimits::min_available_mb`]); "a short machine" is one with less
-/// than twice the floor available. With the floor at `0` (disabled) only the
-/// stall readings count.
+/// than twice the floor available, and a stall counts only under
+/// [`STALL_COUNTS_UNDER_FLOORS`] floors. With the floor at `0` (disabled) only
+/// the stall readings count, whatever is available.
 pub fn pressure_level(machine: &MachineMemory, floor_mb: u64) -> PressureLevel {
     let short = floor_mb > 0 && machine.available_mb < floor_mb.saturating_mul(2);
     let swap_used_pct = match machine.swap_total_mb {
         0 => 0,
         total => total.saturating_sub(machine.swap_free_mb) * 100 / total,
     };
-    let psi = machine.psi;
+    let stall_counts = floor_mb == 0
+        || machine.available_mb < floor_mb.saturating_mul(STALL_COUNTS_UNDER_FLOORS);
+    let psi = machine.psi.filter(|_| stall_counts);
     let severe = psi.is_some_and(|psi| {
         psi.full_avg10 >= PSI_SEVERE_FULL_AVG10 || psi.some_avg60 >= PSI_SEVERE_SOME_AVG60
     }) || (short && swap_used_pct >= SWAP_SEVERE_USED_PCT);
@@ -2040,11 +2061,13 @@ pub async fn run_daemon(
     let machine_now = machine_memory();
     tracing::info!(
         "machine memory floor: unload when less than {} MB is available, now {:?} MB of {:?} MB; \
-         also on memory stall (PSI some avg10 >= {}, severe at avg60 >= {} or full >= {}) and on swap \
-         {}%/{}% used under twice the floor; {} ({} to change; 0 disables the whole machine watch)",
+         also on memory stall under {} floors available (PSI some avg10 >= {}, severe at avg60 >= {} \
+         or full >= {}) and on swap {}%/{}% used under twice the floor; {} ({} to change; 0 disables \
+         the whole machine watch)",
         limits.min_available_mb,
         mem_available_kib().map(|kib| kib / 1024),
         machine_now.map(|machine| machine.total_mb),
+        STALL_COUNTS_UNDER_FLOORS,
         PSI_STRAINED_SOME_AVG10,
         PSI_SEVERE_SOME_AVG60,
         PSI_SEVERE_FULL_AVG10,
@@ -2604,12 +2627,22 @@ mod watchdog_tests {
             ("swap almost full, short", machine(12_000, 14_745, CALM_PSI), Severe),
             // The second reset: 4.3 GB available, swap at zero.
             ("10:55 reset", machine(4_320, 16_382, CALM_PSI), Severe),
-            ("stall 10% over 10 s", machine(40_000, 0, psi(10, 0, 0)), Strained),
-            ("stall 9.99% over 10 s", machine(40_000, 0, Some(MemoryPsi {
+            ("stall 10% over 10 s", machine(15_000, 0, psi(10, 0, 0)), Strained),
+            ("stall 9.99% over 10 s", machine(15_000, 0, Some(MemoryPsi {
                 some_avg10: PsiShare(999), ..CALM_PSI.unwrap()
             })), Calm),
-            ("stall 20% over a minute", machine(40_000, 0, psi(25, 20, 0)), Severe),
-            ("whole machine stalled", machine(40_000, 0, psi(10, 5, 10)), Severe),
+            ("stall 20% over a minute", machine(15_000, 0, psi(25, 20, 0)), Severe),
+            ("whole machine stalled", machine(15_000, 0, psi(10, 5, 10)), Severe),
+            // A stall counts under three floors (18432) available, not at them.
+            ("whole machine stalled, 3 floors - 1", machine(18_431, 0, psi(10, 5, 10)), Severe),
+            ("whole machine stalled, 3 floors", machine(18_432, 0, psi(10, 5, 10)), Calm),
+            // Real thrash of 2026-11-27 above twice the floor: 13:24 and 20:04.
+            ("13:24 runaway, 15.8 GB", machine(15_802, 0, psi(16, 5, 16)), Severe),
+            ("20:04, 17.9 GB", machine(17_913, 0, psi(27, 8, 18)), Severe),
+            // Stalls of a roomy machine, an unload gave back 11 MB and cost a
+            // 168 s reload (2026-11-28 22:20, swap off), or 0.4 MB (21:11).
+            ("22:20 stall, 31.5 GB", machine(31_554, 0, psi(19, 7, 15)), Calm),
+            ("21:11 stall, 32.8 GB", machine(32_837, 0, psi(13, 5, 12)), Calm),
             ("no PSI, roomy", machine(40_000, 0, None), Calm),
             ("no PSI, swap almost full, short", machine(5_000, 16_000, None), Severe),
         ];
@@ -2642,8 +2675,8 @@ mod watchdog_tests {
     fn pressure_decision_table() {
         use WatchdogAction::{RetireAndUnload, Unload};
         const STAY: WatchdogAction = WatchdogAction::None;
-        let strained = machine(40_000, 0, psi(15, 5, 0));
-        let severe = machine(40_000, 0, psi(40, 30, 12));
+        let strained = machine(15_000, 0, psi(15, 5, 0));
+        let severe = machine(15_000, 0, psi(40, 30, 12));
         let calm = machine(40_000, 0, CALM_PSI);
         let secs = |s| Some(Duration::from_secs(s));
         let first = None;
@@ -3155,6 +3188,8 @@ mod watchdog_tests {
             ("01:52 storm start, 4 GB", 4_000, 0, calm, FLOOR, true),
             ("10:55, 1.8 GB", 1_800, 16_000, calm, FLOOR, true),
             ("9 GB, stalling", 9_000, 0, psi(12, 3, 1), FLOOR, true),
+            // A relay with 31 GB free does not hold back its spawn over a stall.
+            ("22:20, 31.5 GB, stalling", 31_554, 0, psi(19, 7, 15), FLOOR, false),
             ("9 GB, swap full", 9_000, 15_000, None, FLOOR, true),
             ("roomy, old swap", 30_000, 9_000, calm, FLOOR, false),
             ("exactly the floor", FLOOR, 0, calm, FLOOR, false),
