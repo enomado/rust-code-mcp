@@ -14,8 +14,9 @@
 //!
 //! Every watchdog reacts to memory already taken; only a check before the load
 //! can keep the load from taking it. The check needs the load's cost before
-//! it runs, and that cost is what the previous load of the same project
-//! measured — kept on disk the way the price of a GPU session is
+//! it runs, and that cost is the largest of what the recent loads of the same
+//! project measured ([`next_history`] says why not the latest) — kept on disk
+//! the way the price of a GPU session is
 //! (`rmc_engine::embeddings::vram_ledger`), so the first load of a new daemon
 //! is checked too.
 //!
@@ -132,7 +133,9 @@ pub struct Shortfall {
 impl std::fmt::Display for Shortfall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let expected = match self.expected_mb {
-            Some(mb) => format!("its expected peak {mb} MB (measured at its last load)"),
+            Some(mb) => format!(
+                "its expected peak {mb} MB (the largest of its last {PRICE_HISTORY} loads)"
+            ),
             None => "no measured peak".to_string(),
         };
         write!(
@@ -331,7 +334,8 @@ impl Admitted<'_> {
         {
             let mb = rise_kib / 1024;
             tracing::info!(
-                "load peak of {}: +{mb} MB over the footprint at its start; kept as its price",
+                "load peak of {}: +{mb} MB over the footprint at its start; its price is the \
+                 largest of its last {PRICE_HISTORY} loads",
                 self.project.display()
             );
             write_price(&config.prices_dir, &self.project, mb);
@@ -437,19 +441,83 @@ pub(super) fn read_price(prices_dir: &Path, project: &Path) -> Option<u64> {
     (lines.next()? == project.to_string_lossy()).then_some(mb)
 }
 
-/// Keep the latest measurement, not the largest: a workspace shrinks too, and
-/// a one-off overestimate (a load beside another project's) should not refuse
-/// that project for ever. Zero is not written — it is what an unmeasurable
-/// load reads, not a price. Best effort: an unwritable data directory costs
-/// only the next check.
+/// How many recent measurements a price is the largest of.
+pub(super) const PRICE_HISTORY: usize = 8;
+
+/// The measurements kept after one more, oldest first, and the price they
+/// make: the largest of the last [`PRICE_HISTORY`].
+///
+/// # Why not the latest (2026-11-27 acceptance)
+///
+/// A load into a daemon that has just dropped another context of the same
+/// project reuses the pages that context freed but the allocator kept: its
+/// footprint rises less. The workspace measured +5.1 to +7.0 GB in fresh
+/// daemons and +2.6, +3.4, +4.2 GB on reloads; at 21:03 UTC a reload wrote
+/// 3409 MB, at 21:36 earlyoom killed that daemon, and the successor — a fresh
+/// process, nothing to reuse — was admitted at 9.4 GB available on the 3409 MB
+/// price and rose +5784 MB. On the largest recent price (6330 MB) it would
+/// have been refused. The cheap reload is the exception and the fresh load is
+/// the case the gate is for, so the price is the dear one. A workspace that
+/// really shrinks, or a one-off overestimate (a load beside another
+/// project's), still leaves the price after `PRICE_HISTORY` loads.
+pub(super) fn next_history(old: &[u64], mb: u64) -> (Vec<u64>, u64) {
+    let keep_from = (old.len() + 1).saturating_sub(PRICE_HISTORY);
+    let mut history: Vec<u64> = old.iter().copied().skip(keep_from).collect();
+    history.push(mb);
+    let price = history.iter().copied().max().unwrap();
+    (history, price)
+}
+
+/// The measurements kept for `project`, oldest first: the third line of its
+/// price file, or the price alone in a file from before the history (two
+/// lines). Empty when there is no price of this directory.
+fn read_history(prices_dir: &Path, project: &Path) -> Vec<u64> {
+    let Ok(text) = std::fs::read_to_string(price_path(prices_dir, project)) else {
+        return Vec::new();
+    };
+    let mut lines = text.lines();
+    let (Some(price), Some(dir)) = (lines.next(), lines.next()) else {
+        return Vec::new();
+    };
+    if dir != project.to_string_lossy() {
+        return Vec::new();
+    }
+    let recent: Vec<u64> = lines
+        .next()
+        .and_then(|line| line.strip_prefix("recent:"))
+        .map(|line| line.split_whitespace().filter_map(|mb| mb.parse().ok()).collect())
+        .unwrap_or_default();
+    if !recent.is_empty() {
+        return recent;
+    }
+    price.trim().parse().ok().into_iter().collect()
+}
+
+/// Add a measurement to `project`'s history and keep the largest of the
+/// recent ones as its price ([`next_history`]). Zero is not written — it is
+/// what an unmeasurable load reads, not a price. Best effort: an unwritable
+/// data directory costs only the next check. Two daemons writing one file at
+/// once (a hand-over) lose one measurement, not the file: the write is a
+/// rename.
 pub(super) fn write_price(prices_dir: &Path, project: &Path, mb: u64) {
     if mb == 0 {
         return;
     }
+    let (history, price) = next_history(&read_history(prices_dir, project), mb);
+    let recent = history
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(" ");
     let path = price_path(prices_dir, project);
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     let written = std::fs::create_dir_all(prices_dir)
-        .and_then(|()| std::fs::write(&tmp, format!("{mb}\n{}\n", project.to_string_lossy())))
+        .and_then(|()| {
+            std::fs::write(
+                &tmp,
+                format!("{price}\n{}\nrecent: {recent}\n", project.to_string_lossy()),
+            )
+        })
         .and_then(|()| std::fs::rename(&tmp, &path));
     if let Err(error) = written {
         let _ = std::fs::remove_file(&tmp);
@@ -665,6 +733,65 @@ mod tests {
         assert!(gate.admit_with(&other, || Some(14000)).is_err());
         drop(first);
         assert!(gate.admit_with(&other, || Some(14000)).is_ok());
+    }
+
+    /// The workspace's measurements of 2026-11-27 in order, as the daemons
+    /// logged them (MB). The cheap reloads (4353, 2642, 3409, 4215) must not
+    /// become the price: the 21:36 successor was admitted at 9.4 GB available
+    /// on 3409 MB and rose +5784 MB.
+    #[test]
+    fn the_price_is_the_largest_recent_load_not_the_latest() {
+        let day = [
+            5812, 5754, 4353, 5883, 5813, 5932, 5146, 6958, 6890, 6557, 5387, 4777, 4901, 5073,
+            2642, 4731, 5209, 5634, 5694, 6314, 6330, 3409,
+        ];
+        let mut history = Vec::new();
+        let mut prices = Vec::new();
+        for mb in day {
+            let (next, price) = next_history(&history, mb);
+            assert!(next.len() <= PRICE_HISTORY, "the history is bounded");
+            history = next;
+            prices.push(price);
+        }
+        // After the 21:03 reload (3409 MB) the price is the 20:36 load's.
+        assert_eq!(*prices.last().unwrap(), 6330);
+        // The 18:14 reload (2642 MB) did not lower it either.
+        assert_eq!(prices[14], 6958);
+        // The 6958 MB load leaves the price after PRICE_HISTORY more loads.
+        assert_eq!(prices[7 + PRICE_HISTORY - 1], 6958);
+        assert_eq!(prices[7 + PRICE_HISTORY], 6890);
+        // The 21:36 admission: 9440 MB available, floor 6343 MB.
+        assert!(matches!(
+            admit(Some(9440), 6343, Some(*prices.last().unwrap()), 0),
+            Admission::Refuse(_)
+        ));
+        // A workspace that shrinks for good is priced at its new size.
+        for _ in 0..PRICE_HISTORY {
+            let (next, price) = next_history(&history, 3000);
+            history = next;
+            prices.push(price);
+        }
+        assert_eq!(*prices.last().unwrap(), 3000);
+    }
+
+    /// The file keeps the history; a two-line file from before it reads as a
+    /// history of its one price, and every reader of the first line still
+    /// reads the price.
+    #[test]
+    fn the_price_file_keeps_its_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = Path::new("/w");
+        std::fs::write(price_path(dir.path(), project), "6330\n/w\n").unwrap();
+        write_price(dir.path(), project, 3409);
+        assert_eq!(read_price(dir.path(), project), Some(6330));
+        assert_eq!(read_history(dir.path(), project), vec![6330, 3409]);
+        write_price(dir.path(), project, 7000);
+        assert_eq!(read_price(dir.path(), project), Some(7000));
+        assert_eq!(read_history(dir.path(), project), vec![6330, 3409, 7000]);
+        // Another directory's file under a colliding hash gives no history.
+        std::fs::write(price_path(dir.path(), project), "9000\n/elsewhere\nrecent: 9000\n")
+            .unwrap();
+        assert!(read_history(dir.path(), project).is_empty());
     }
 
     #[test]
