@@ -141,6 +141,15 @@ fs2 = "0.4"
 
 [patch.crates-io]
 fastembed = { path = "vendor/fastembed" }
+# rowan with the `tree-arena` feature: green trees in regions of their own
+# (mmap chunks, each returned to the kernel when its last tree dies) instead of
+# the global allocator, where evicted trees leave holes among long-lived memos.
+# On a ~2400-crate workspace: load peak 8.0 -> 6.1 GiB, resident after work
+# 5.9 -> 4.2 GiB. The fork is the crates.io release 0.18.0-alpha.2 plus that
+# feature, checked out next to this repo like the rust-analyzer fork above; the
+# version is the release's, so the patch applies (unlike the RA crates, a
+# `[patch]` works here). `rmc-server` turns the feature on.
+rowan = { path = "../rowan-bur" }
 
 # Dependencies optimised in dev and test builds; the workspace's own crates stay
 # at opt-level 0 for quick rebuilds. `test` inherits these from `dev`.

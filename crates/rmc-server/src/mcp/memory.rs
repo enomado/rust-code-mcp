@@ -244,6 +244,11 @@ pub struct ArenaResidency {
     /// Of that, resident or in swap. `mapped − held` is what trims returned
     /// plus what was never touched.
     pub held_kib: u64,
+    /// Resident or swapped pages of the syntax trees' own allocator (rowan
+    /// `tree-arena`, its regions' reservation): live trees and the not yet
+    /// emptied chunks they sit in. Never counted as an arena, whatever the
+    /// alignment of the reservation.
+    pub trees_held_kib: u64,
 }
 
 /// `None` off Linux.
@@ -252,7 +257,7 @@ pub fn arena_residency() -> Option<ArenaResidency> {
     {
         std::fs::read_to_string("/proc/self/smaps")
             .ok()
-            .map(|text| parse_arena_residency(&text))
+            .map(|text| parse_arena_residency(&text, rowan::tree_arena::reservation()))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -260,33 +265,57 @@ pub fn arena_residency() -> Option<ArenaResidency> {
     }
 }
 
-pub(crate) fn parse_arena_residency(text: &str) -> ArenaResidency {
+/// `trees` is the tree allocator's reservation (start, length), if it has one:
+/// its mappings are the trees', not glibc's.
+pub(crate) fn parse_arena_residency(text: &str, trees: Option<(usize, usize)>) -> ArenaResidency {
     let mut residency = ArenaResidency {
         mappings: 0,
         mapped_kib: 0,
         held_kib: 0,
+        trees_held_kib: 0,
     };
-    // Whether the mapping whose field lines are being read is an arena's.
-    let mut in_arena = false;
+    let in_trees = |start: u64| {
+        trees.is_some_and(|(base, len)| start >= base as u64 && start < (base + len) as u64)
+    };
+    // Whose the mapping is whose field lines are being read.
+    #[derive(PartialEq)]
+    enum Owner {
+        Arena,
+        Trees,
+        Other,
+    }
+    let mut owner = Owner::Other;
     for line in text.lines() {
         if let Some(header) = parse_mapping_header(line) {
-            in_arena = header.name == "[heap]"
+            owner = if in_trees(header.start) {
+                Owner::Trees
+            } else if header.name == "[heap]"
                 || (header.name == "[anonymous]"
                     && header.perms.starts_with("rw")
-                    && header.start % GLIBC_HEAP_ALIGN == 0);
-            if in_arena {
+                    && header.start % GLIBC_HEAP_ALIGN == 0)
+            {
+                Owner::Arena
+            } else {
+                Owner::Other
+            };
+            if owner == Owner::Arena {
                 residency.mappings += 1;
                 residency.mapped_kib += (header.end - header.start) / 1024;
             }
             continue;
         }
-        if !in_arena {
+        if owner == Owner::Other {
             continue;
         }
         let mut tokens = line.split_whitespace();
         if let Some("Rss:" | "Swap:") = tokens.next() {
             // The kernel's own format: `Rss:   1234 kB`.
-            residency.held_kib += tokens.next().unwrap().parse::<u64>().unwrap();
+            let kib = tokens.next().unwrap().parse::<u64>().unwrap();
+            match owner {
+                Owner::Arena => residency.held_kib += kib,
+                Owner::Trees => residency.trees_held_kib += kib,
+                Owner::Other => unreachable!(),
+            }
         }
     }
     residency
@@ -553,6 +582,8 @@ pub fn release_free_memory() -> bool {
         // SAFETY: `malloc_trim` takes a pad in bytes and is safe to call at any
         // time from any thread; it only walks the allocator's own free lists.
         unsafe { libc::malloc_trim(0) };
+        // The syntax trees' own allocator (rowan `tree-arena`) needs no call:
+        // it returns a chunk to the kernel the moment its last tree dies.
         true
     }
     #[cfg(not(any(feature = "mimalloc", all(target_os = "linux", target_env = "gnu"))))]
@@ -721,10 +752,15 @@ VmFlags: rd wr mr mw me ac
 
     /// Arena heaps are `[heap]` and the writable anonymous mappings on a
     /// 64 MiB boundary; a thread stack, a file, an unaligned anonymous mapping
-    /// and a heap's `PROT_NONE` reserve are not.
+    /// and a heap's `PROT_NONE` reserve are not. The syntax trees'
+    /// reservation is theirs even on a 64 MiB boundary.
     #[test]
     fn arena_residency_counts_only_the_allocators_mappings() {
         let text = "\
+7f0100000000-7f0110000000 rw-p 00000000 00:00 0
+Size:             262144 kB
+Rss:                5000 kB
+Swap:                 20 kB
 7f0004000000-7f0008000000 rw-p 00000000 00:00 0
 Size:              65536 kB
 Rss:               40000 kB
@@ -747,11 +783,12 @@ Swap:                 10 kB
 VmFlags: rd wr mr mw me ac
 ";
         assert_eq!(
-            parse_arena_residency(text),
+            parse_arena_residency(text, Some((0x7f01_0000_0000, 0x1000_0000))),
             ArenaResidency {
                 mappings: 3,
                 mapped_kib: 65536 + 32768 + 4096,
                 held_kib: 41000 + 20000 + 3010,
+                trees_held_kib: 5020,
             }
         );
     }
@@ -890,6 +927,31 @@ VmFlags: rd wr mr mw me ac
         assert!(
             release_and_measure().attempted,
             "glibc and mimalloc builds must both have a working release path"
+        );
+    }
+
+    /// The trees rust-analyzer parses here live in the tree allocator and the
+    /// rest of the heap does not: the rowan in this build is the patched fork
+    /// with `tree-arena` on (`[patch.crates-io]` + the feature in this crate's
+    /// manifest). If the patch stops applying, this file no longer compiles
+    /// (`rowan::tree_arena` is the fork's); if the arena stops being used, the
+    /// first assertion fails.
+    #[test]
+    fn parsed_syntax_trees_live_in_the_tree_arena() {
+        let parse = ra_ap_syntax::SourceFile::parse(
+            "fn answer() -> u32 { 42 }\nstruct Unit;\n",
+            ra_ap_syntax::Edition::CURRENT,
+        );
+        let root = parse.syntax_node();
+        let green = root.green();
+        assert!(
+            rowan::tree_arena::owns(&*green as *const rowan::GreenNodeData as *const u8),
+            "a tree parsed through rust-analyzer is outside the tree arena"
+        );
+        let ordinary = vec![0u8; 256];
+        assert!(
+            !rowan::tree_arena::owns(ordinary.as_ptr()),
+            "an ordinary heap block answers as a tree: the check above proves nothing"
         );
     }
 }

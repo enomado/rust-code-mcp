@@ -7207,6 +7207,7 @@ dependencies = [
  "rmc-graph",
  "rmc-indexing",
  "rmcp",
+ "rowan",
  "serde",
  "serde_json",
  "syntax",
@@ -7264,11 +7265,10 @@ dependencies = [
 [[package]]
 name = "rowan"
 version = "0.18.0-alpha.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aaea44c3d95fde0fcd2f4207a3de502924cc484eecdf76af64895afd4207dec5"
 dependencies = [
  "countme",
  "hashbrown 0.14.5",
+ "libc",
  "memoffset",
  "rustc-hash 1.1.0",
  "text-size",

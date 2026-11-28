@@ -81,6 +81,10 @@ ra_ap_hir           = { workspace = true }
 # The `Arc` rust-analyzer's database inputs are built with (a source root set
 # when a refresh patches an added file in); the lockfile's version.
 triomphe = { version = "0.1.14", default-features = false, features = ["std"] }
+# Not used for its trees (those come through `ra_ap_syntax`): named here to turn
+# on `tree-arena` for every rowan in the build (the patched fork, see the
+# workspace manifest), and for its `tree_arena` residency report.
+rowan = { version = "=0.18.0-alpha.2", features = ["tree-arena"] }
 
 # Returning free memory to the kernel: `malloc_trim` on glibc builds; and
 # `mallinfo2`, which says how much of the heap is in use and how much is free.

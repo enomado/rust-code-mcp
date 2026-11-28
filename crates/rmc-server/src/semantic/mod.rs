@@ -406,6 +406,7 @@ pub struct InternerRow {
 const LINE_FILE: &str = "file_mappings";
 const LINE_OUTSIDE: &str = "anonymous_outside_allocator";
 const LINE_FREE: &str = "allocator_free";
+const LINE_TREES: &str = "tree_arena";
 const LINE_FOREIGN: &str = "outside_rust_heap";
 const LINE_OVERHEAD: &str = "allocator_overhead";
 const LINE_SALSA: &str = "salsa";
@@ -453,9 +454,20 @@ fn process_portrait(
             // Chunks with an `mmap` of their own are outside the arenas and are
             // in use for as long as they exist, so resident in full.
             let mmapped = allocator.mmapped_bytes as i64;
+            // The syntax trees' own allocator (rowan `tree-arena`) maps
+            // anonymous memory glibc does not see; cut it out of "outside".
+            let trees = kib(arenas.trees_held_kib);
+            lines.push(PortraitLine {
+                owner: LINE_TREES,
+                bytes: trees,
+                what: "resident or swapped pages of the syntax trees' own allocator (rowan \
+                       tree-arena regions): live green trees and the chunks they keep; salsa's \
+                       parse memos count the live trees as well, so `unattributed` is short by \
+                       them",
+            });
             lines.push(PortraitLine {
                 owner: LINE_OUTSIDE,
-                bytes: held_anonymous - arena_held - mmapped,
+                bytes: held_anonymous - arena_held - mmapped - trees,
                 what: "anonymous memory (resident or swapped) outside the allocator's arenas and \
                        chunks: thread stacks, runtimes mapping their own memory",
             });
@@ -7148,6 +7160,26 @@ path = "src/lib.rs"
             .memory_breakdown(project, 0)
             .expect("the probe project is loaded");
         let process = report.process.expect("a portrait on linux");
+        // The number that compares across allocators: what the kernel holds.
+        let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+        let status_gib = |key: &str| {
+            let kib: f64 = status
+                .lines()
+                .find_map(|line| line.strip_prefix(key))
+                .unwrap_or_else(|| panic!("{key} in /proc/self/status"))
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            kib / (1 << 20) as f64
+        };
+        println!(
+            "{stage:<16} RSS {:.2} GiB swap {:.2} GiB | tree chunks {:.2} GiB",
+            status_gib("VmRSS:"),
+            status_gib("VmSwap:"),
+            gib(rowan::tree_arena::chunk_bytes() as i64)
+        );
         let lines: Vec<String> = process
             .lines
             .iter()
