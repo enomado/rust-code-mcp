@@ -266,7 +266,8 @@ pub(crate) const BUILD_SCRIPTS_ENV: &str = "RMC_BUILD_SCRIPTS";
 ///
 /// One cargo invocation per project load, sharing the workspace's own `target/`
 /// (so it reuses what is already built, and can block on the directory lock
-/// while another cargo holds it). With cargo ≥ 1.89 rust-analyzer passes
+/// while another cargo holds it) — with the workspace's default features, not
+/// the load's `All`, or nothing is reused (`build_scripts_cargo_config`). With cargo ≥ 1.89 rust-analyzer passes
 /// `--compile-time-deps`, which builds *only* build scripts and proc macros
 /// rather than checking the workspace; older cargo falls back to a full
 /// `cargo check`, which is where the cost would actually bite.
@@ -330,8 +331,55 @@ pub(crate) fn project_workspace(
     cargo_config: &CargoConfig,
     load_config: &LoadCargoConfig,
 ) -> Result<ProjectWorkspace> {
-    project_workspace_at(path, cargo_config, load_config, &|_| {})
-        .context("Failed to load workspace")
+    // Metadata with `cargo_config` as given (`All` for a full load: the index
+    // sees every feature); the build scripts separately, see
+    // `build_scripts_cargo_config`.
+    let metadata_only = LoadCargoConfig {
+        load_out_dirs_from_check: false,
+        // `self::`: the parameter `load_config` shadows the function
+        ..self::load_config()
+    };
+    let mut workspace = project_workspace_at(path, cargo_config, &metadata_only, &|_| {})
+        .context("Failed to load workspace")?;
+    if load_config.load_out_dirs_from_check {
+        let scripts = workspace
+            .run_build_scripts(&build_scripts_cargo_config(cargo_config), &|_| {})
+            .context("Failed to run build scripts")?;
+        if let Some(error) = scripts.error() {
+            tracing::debug!(
+                "Errors occurred while running build scripts for {}: {error}",
+                path.display()
+            );
+        }
+        workspace.set_build_scripts(scripts);
+    }
+    Ok(workspace)
+}
+
+/// The configuration the build scripts run with: the load's own, but the
+/// workspace's default features instead of `--all-features`.
+///
+/// # Why not `All`
+///
+/// The run builds into the workspace's own `target/` to reuse what its cargo
+/// commands already built. Nobody there builds `--all-features`, so with `All`
+/// every build script and proc macro was a variant of its own: one large
+/// workspace compiled 3.1k unit-seconds across 125 daily loads,
+/// each manifest edit twice, plus crates only `--all-features` pulls in
+/// (`libsql-ffi`, `whisper-rs-sys`, `aws-lc-sys`). With the default features
+/// (and `resolver.feature-unification = "workspace"`) the units are the
+/// ones the workspace's own `check` already has.
+///
+/// # What it costs
+///
+/// A crate that only a non-default feature brings into the graph gets no
+/// `OUT_DIR`: its `include!`d generated code is invisible to the index, as
+/// with `RMC_BUILD_SCRIPTS=0`, for that crate alone.
+fn build_scripts_cargo_config(cargo_config: &CargoConfig) -> CargoConfig {
+    CargoConfig {
+        features: CargoFeatures::default(),
+        ..cargo_config.clone()
+    }
 }
 
 /// Warm the caches of every crate, in batches: what a load does last, and a
@@ -655,8 +703,12 @@ fn prime_batches(db: &RootDatabase, all: &[Crate], batch_files: usize) -> Vec<Ve
 
 #[cfg(test)]
 mod tests {
-    use super::{full_workspace_cargo_config, load_unprimed, parse_build_scripts, prime_batches};
+    use super::{
+        build_scripts_cargo_config, full_workspace_cargo_config, load_unprimed,
+        parse_build_scripts, prime_batches,
+    };
     use ra_ap_ide_db::base_db::{Crate, SourceDatabase, all_crates};
+    use ra_ap_project_model::CargoFeatures;
     use std::collections::{HashMap, HashSet};
     use std::path::Path;
 
@@ -773,6 +825,31 @@ mod tests {
                 "{on:?} is not an off-switch and must leave build scripts on"
             );
         }
+    }
+
+    /// A full load reads metadata with every feature, but its build scripts
+    /// must run with the workspace's default ones — `--all-features` builds a
+    /// variant nobody else in the shared `target/` uses (buildgrind s304).
+    /// Everything else of the load's configuration is kept.
+    #[test]
+    fn build_scripts_run_with_default_features_of_a_full_load() {
+        let full = full_workspace_cargo_config().expect("the default config");
+        assert!(
+            matches!(full.features, CargoFeatures::All),
+            "the index still sees every feature"
+        );
+        let scripts = build_scripts_cargo_config(&full);
+        assert!(
+            matches!(
+                &scripts.features,
+                CargoFeatures::Selected { features, no_default_features: false } if features.is_empty()
+            ),
+            "build scripts: default features, got {:?}",
+            scripts.features
+        );
+        assert_eq!(scripts.all_targets, full.all_targets);
+        assert_eq!(scripts.set_test, full.set_test);
+        assert_eq!(scripts.no_deps, full.no_deps);
     }
 
     /// Unset means "like cargo" — the fix ships on; a misspelt value fails
