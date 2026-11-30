@@ -166,9 +166,11 @@ fn load_with(directory: &Path, prefill_caches: bool, crates: Option<&BTreeSet<St
         proc_macro_processes: 1,
     };
 
-    let (db, vfs, _proc_macro) =
+    let (mut db, vfs, _proc_macro) =
         load_workspace_at(&canonical, &cargo_config, &load_config, &|_| {})
             .with_context(|| format!("failed to load workspace at {}", canonical.display()))?;
+
+    crate::vfs_text::restore_line_endings(&mut db, &vfs)?;
 
     let mut local_crates = filter_local_crates(&db, &vfs, &targets, &workspace_root);
     if let Some(crates) = crates {
@@ -445,6 +447,28 @@ fn target_kind_rank(kind: &str) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graph_loader_preserves_disk_text_offsets() {
+        use ra_ap_ide_db::base_db::SourceDatabase;
+        use ra_ap_vfs::VfsPath;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("Cargo.toml"),
+            "[package]\nname=\"line_endings\"\nversion=\"0.1.0\"\nedition=\"2021\"\n").unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        let source = "const HEADER: &str = \"😀\";\r\n\npub fn kept() {}\r\n";
+        let path = root.join("src/lib.rs");
+        std::fs::write(&path, source).unwrap();
+        let loaded = load_with(&root, false, None).unwrap();
+        let path = VfsPath::from(ra_ap_vfs::AbsPathBuf::assert_utf8(path));
+        let (file_id, _) = loaded.vfs.file_id(&path).unwrap();
+        assert_eq!(loaded.db.file_text(file_id).text(&loaded.db).as_ref(), source);
+        let model = crate::graph::extract::extract(&loaded);
+        let kept = model.nodes.values().find(|node| node.display_name == "kept").unwrap();
+        let (start, end) = kept.span.unwrap();
+        assert_eq!(&source[start as usize..end as usize], "pub fn kept() {}");
+    }
 
     #[test]
     fn loads_self_workspace() {

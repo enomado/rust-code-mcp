@@ -294,6 +294,43 @@ mod tests {
     }
 
     #[test]
+    fn crlf_sources_keep_disk_byte_offsets_after_load_and_reload() {
+        let _analysis = holding_an_analysis();
+        let dir = tempfile::tempdir().expect("create workspace tempdir");
+        let root = dir.path();
+        workspace(root);
+        for file in ["base/src/lib.rs", "base/src/a.rs", "app/src/lib.rs"] {
+            let text = read(root, file).replace("\n", "\r\n");
+            write_file(&root.join(file), &text);
+        }
+        // Keep mixed endings too: expanding every LF back to CRLF loses bytes.
+        let app = read(root, "app/src/lib.rs").replacen("\r\n", "\n", 1);
+        write_file(&root.join("app/src/lib.rs"), &app);
+        let service = SemanticService::new();
+        for reload in [false, true] {
+            if reload {
+                let source = read(root, "base/src/a.rs");
+                write_file(&root.join("base/src/a.rs"), &format!("// changed\r\n{source}"));
+                let manifest = root.join("base/Cargo.toml");
+                let text = fs::read_to_string(&manifest).unwrap();
+                write_file(&manifest, &format!("{text}\n[features]\nextra = []\n"));
+            }
+            let edit = service
+                .mover_edit(root, &move_item("base::a::foo", "base::b"))
+                .expect("move preview");
+            for file in &edit.files {
+                assert_eq!(file.before, fs::read_to_string(&file.path).unwrap(),
+                    "reload={reload}: {}", file.path.display());
+            }
+            assert_eq!(read(root, "app/src/lib.rs"), app, "preview wrote bytes");
+            if reload {
+                write_all(&edit).expect("apply from the reloaded snapshot");
+                assert!(read(root, "app/src/lib.rs").contains("base::b::foo()"));
+            }
+        }
+    }
+
+    #[test]
     fn a_refused_move_says_rust_analyzer_refused() {
         let _analysis = holding_an_analysis();
         let dir = tempfile::tempdir().expect("create workspace tempdir");

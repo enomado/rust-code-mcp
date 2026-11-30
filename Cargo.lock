@@ -5983,6 +5983,7 @@ dependencies = [
  "edition",
  "ra-ap-rustc_lexer",
  "rustc-literal-escaper",
+ "stdx",
  "tracing",
  "winnow 0.7.13",
 ]
@@ -6289,6 +6290,7 @@ dependencies = [
  "intern",
  "paths",
  "postcard",
+ "ra-ap-rustc_lexer",
  "rayon",
  "rustc-hash 2.1.1",
  "semver",
@@ -7534,7 +7536,7 @@ dependencies = [
 
 [[package]]
 name = "salsa"
-version = "0.28.5"
+version = "0.28.7"
 dependencies = [
  "boxcar",
  "crossbeam-queue",
@@ -7558,11 +7560,11 @@ dependencies = [
 
 [[package]]
 name = "salsa-macro-rules"
-version = "0.28.5"
+version = "0.28.7"
 
 [[package]]
 name = "salsa-macros"
-version = "0.28.5"
+version = "0.28.7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9257,6 +9259,7 @@ dependencies = [
  "crossbeam-channel",
  "fst",
  "indexmap 2.14.0",
+ "memchr",
  "nohash-hasher",
  "paths",
  "rustc-hash 2.1.1",

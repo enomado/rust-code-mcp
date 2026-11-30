@@ -433,6 +433,7 @@ fn load_unprimed(
     let (vfs, _) =
         load_workspace_into_db(workspace, &cargo_config.extra_env, &load_config, &mut db)
             .context("Failed to load workspace")?;
+    rmc_graph::vfs_text::restore_line_endings(&mut db, &vfs)?;
     // The load set every set of the partition as a root, numbered by its index.
     let root_count = LocalRoots::get(&db).roots(&db).len() + LibraryRoots::get(&db).roots(&db).len();
     let layout = SourceLayout::of(folders, path, manifests, root_count);

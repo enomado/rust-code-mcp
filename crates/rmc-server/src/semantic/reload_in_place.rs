@@ -227,7 +227,13 @@ pub(super) fn reload_in_place(ctx: &mut ProjectContext, canonical: &Path) -> Res
         let text = match file.change {
             // A load leaves a non-UTF-8 file without a text; the closest a
             // database that had one can come is an empty one.
-            Change::Create(bytes, _) | Change::Modify(bytes, _) => String::from_utf8(bytes).ok(),
+            Change::Create(contents, _) | Change::Modify(contents, _) => match contents {
+                ra_ap_vfs::FileContents::Text { line_endings: ra_ap_vfs::LineEndings::Dos, .. } => {
+                    Some(rmc_graph::vfs_text::raw_crlf_text(&vfs, file.file_id)?)
+                }
+                ra_ap_vfs::FileContents::Text { text, .. } => Some(text),
+                ra_ap_vfs::FileContents::Binary(_) => None,
+            },
             Change::Delete => None,
         };
         if text.is_none() {
