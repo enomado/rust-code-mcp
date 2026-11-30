@@ -135,7 +135,9 @@ def main():
                 refused(move('arm_refuses_host', 'host_only', ARM, apply=True))
                 refused(move('host_refuses_embedded', 'embedded_only', HOST, apply=True))
                 mover_result(move('host_preview', 'host_only', HOST))
-                text_of(call('arm_references', 'find_references', symbol_name='base::source::embedded_only', exact=True, target=ARM))
+                for leaf, target in [('host_only', HOST), ('embedded_only', ARM)]:
+                    references = text_of(call('references_before_' + target, 'find_references', symbol_name='base::source::' + leaf, exact=True, target=target))
+                    assert 'consumer/src/lib.rs' in references, references
                 text_of(call('arm_rename_preview', 'rename_symbol', symbol_name='embedded_only', new_name='preview_only', target=ARM))
                 before = tree(root)
                 refused(move('unknown_refused', 'host_only', 'not-a-real-target', apply=True))
@@ -168,6 +170,12 @@ def main():
                     relay.write_text(f'#!{sys.executable}\nimport os\nos.execv({str(binary)!r}, [{str(binary)!r}, "--client", "--socket", {str(sock)!r}])\n')
                     relay.chmod(0o700)
                     env['RMC_BIN'] = str(relay)
+                    for leaf, target in [('host_only', HOST), ('embedded_only', ARM)]:
+                        preview = json.loads(run([sys.executable, args.client_dir / 'mcp_move.py', 'item_mv',
+                            f'base::source::{leaf}', 'base::destination', '--root', root, '--target', target], root, env))
+                        assert preview == (host_edit if target == HOST else arm_edit)
+                        report['transfer_cli_preview_' + target] = preview
+                    assert tree(root) == before, 'CLI target preview wrote sources'
                     # Concurrent callers target the same destination file;
                     # the common workspace writer lock must preserve both.
                     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -184,6 +192,9 @@ def main():
                 assert not (root / 'base/src/host.rs').read_text().strip()
                 present('host_after_both_writes', 'host_only', HOST, 'destination.rs')
                 present('arm_after_both_writes', 'embedded_only', ARM, 'destination.rs')
+                for leaf, target in [('host_only', HOST), ('embedded_only', ARM)]:
+                    references = text_of(call('references_after_' + target, 'find_references', symbol_name='base::destination::' + leaf, exact=True, target=target))
+                    assert 'consumer/src/lib.rs' in references, references
                 # Distinct lib/bin target names use normal Rust paths.
                 bin_args = dict(item='tool_cli::source::BinOnly', destination='tool_cli::sink', target=HOST, show_edits=True)
                 mover_result(call('bin_preview', **bin_args))

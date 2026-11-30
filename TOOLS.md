@@ -291,6 +291,9 @@ See `skills/rmc-rename-symbol/SKILL.md` for the workflow.
 
 ### move_item
 
+Use this semantic operation (or its `item_mv` alias) for items. File/inline
+modules and filesystem batches use [`mod_mv`/`file_mv`](#mod_mv-file_mv-item_mv-checked-transfer-plans).
+
 **Cargo target context:** `find_definition`, `find_references`, `rename_symbol`, `rename_batch`,
 `move_item`/`item_mv`, `rename_crate`, `mod_mv` and `file_mv` accept optional
 `target`: a Cargo target triple or an absolute target JSON specification path.
@@ -2428,3 +2431,24 @@ An applied-but-failed Git/analysis step must be inspected, never replayed.
 
 `item_mv` is an alias of the semantic `move_item`, with the same Rust-path
 parameters and apply. The server calls no legacy mover executable.
+
+For agent refactoring, these MCP operations are the default entry points.
+The supported thin CLI is `tools/refactor/ra_move/mcp_move.py` in the client
+checkout: `mod_mv OLD NEW [OLD NEW ...] --root /abs/workspace [--target TRIPLE]
+[--apply]`, with the same shape for `file_mv`. For `item_mv`, OLD and NEW are
+the Rust item and destination module paths. Relative filesystem CLI paths are
+resolved from `--root`; direct MCP calls require absolute paths. The CLI emits
+JSON, previews by default, checks advertised transfer/target support before
+calling an older daemon, and never starts a separate RA. The legacy mover
+executables remain until the separately planned post-rollout retirement.
+
+Preview/apply recomputes a plan from the current tree, rather than replaying a
+saved `WorkspaceEdit`; no immutable plan token is offered. Inline extraction
+uses `mod_mv`; other IDE assists still require the specific legacy assist or
+an editor. Semantic item moves retain intra-crate impl blocks and reject
+relative item visibility that would change meaning. Syntactic module rules
+do not establish identity for every same-spelled reference. Inspect notes and
+remaining paths, compile affected consumers and Cargo targets, and check
+intra-doc links separately. Full crate rename/relocation stays with the
+Cargo-aware `ra_crate_mv.py` client; its manifest/directory/lock orchestration
+is part of that supported workflow, not a missing daemon operation.

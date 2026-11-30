@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -54,6 +55,7 @@ def main():
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--scratch', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--client-dir', type=Path, help='ra_move checkout: exercise mcp_move.py preview/apply')
     parser.add_argument('--cases', nargs='+', default=['module', 'inline', 'batch', 'path', 'cross', 'files', 'item'])
     args = parser.parse_args()
     args.scratch.mkdir(parents=True, exist_ok=True)
@@ -68,6 +70,11 @@ def main():
                    CARGO_BUILD_BUILD_DIR=str(scratch / 'build'), RMC_BACKGROUND_SYNC='0',
                    RMC_EP_CENSUS='0', RMC_EMBEDDING_PROFILE='local-cpu-small')
         env.pop('RMC_DAEMON', None)
+        if args.client_dir:
+            relay = scratch / 'relay'
+            relay.write_text(f'#!{sys.executable}\nimport os\nos.execv({str(binary)!r}, [{str(binary)!r}, "--client", "--socket", {str(sock)!r}])\n')
+            relay.chmod(0o700)
+            env['RMC_BIN'] = str(relay)
         daemon = client = None
         try:
             with (scratch / 'daemon.log').open('w') as log:
@@ -131,8 +138,17 @@ def main():
                     assert tree(root) == before, 'preview mutated sources'
                     assert run(['git', 'status', '--porcelain'], root, env) == index_before, 'preview changed Git tracking'
                     assert not preview['written'] and not preview['applied']
-                    result['apply'] = client.tool(tool, root, **arguments, apply=True)
-                    applied = mover_result(result['apply'])
+                    if args.client_dir:
+                        paths = [arguments['item'], arguments['destination']] if tool == 'item_mv' else [p for pair in pairs for p in pair]
+                        command = [sys.executable, args.client_dir / 'mcp_move.py', tool, *paths, '--root', root]
+                        result['cli_preview'] = json.loads(run(command, root, env))
+                        assert result['cli_preview'] == preview, 'CLI changed preview'
+                        assert tree(root) == before, 'CLI preview mutated sources'
+                        assert run(['git', 'status', '--porcelain'], root, env) == index_before
+                        applied = result['cli_apply'] = json.loads(run([*command, '--apply'], root, env))
+                    else:
+                        result['apply'] = client.tool(tool, root, **arguments, apply=True)
+                        applied = mover_result(result['apply'])
                     for field in ('changed', 'resources', 'directories', 'moves', 'notes'):
                         assert preview[field] == applied[field], f'preview/apply differs: {field}'
                     assert applied['written']
@@ -143,6 +159,7 @@ def main():
                                 assert not (root / a).exists(), f'source still exists: {a}'
                             run(['git', 'ls-files', '--error-unmatch', '--', b], root, env)
                     result['after_compile'] = run(['cargo', 'test', '--offline', '-q', '-p', 'base', '-p', 'destination', '-p', 'consumer'], root, env)
+                    result['after_check'] = run(['cargo', 'check', '--offline', '-q', '-p', 'base', '-p', 'destination', '-p', 'consumer'], root, env)
                     symbol = 'smoke' if case == 'inline' else 'value' if case in ('files', 'item') else 'answer'
                     result['next_query'] = client.tool('find_definition', root, symbol_name=symbol, exact=True)
                     assert 'error' not in result['next_query']
