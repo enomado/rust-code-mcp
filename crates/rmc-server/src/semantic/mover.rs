@@ -128,7 +128,7 @@ pub(crate) fn insert_use_config() -> InsertUseConfig {
 }
 
 /// The edit of `request`, computed on `analysis` and written nowhere.
-pub(crate) fn compute(analysis: &Analysis, vfs: &Vfs, request: &MoverRequest) -> Result<MoveEdit> {
+pub(crate) fn compute(analysis: &Analysis, db: &ra_ap_ide::RootDatabase, vfs: &Vfs, root: &std::path::Path, request: &MoverRequest) -> Result<MoveEdit> {
     // `?` on the outer `Cancellable` keeps `Cancelled` in the error chain, so
     // a refresh landing under the query asks it again (`is_cancellation`).
     let change = match request {
@@ -142,7 +142,10 @@ pub(crate) fn compute(analysis: &Analysis, vfs: &Vfs, request: &MoverRequest) ->
         } => analysis.rename_crate(crate_name, new_name)?,
     }
     .map_err(|error| anyhow::anyhow!("{REFUSED} {}: {error}", request.describe()))?;
-    edit_of(analysis, vfs, change)
+    let change = repair::inline_destination(db, request, change)?;
+    let mut edit = edit_of(analysis, vfs, change.clone())?;
+    repair::complete(analysis, db, vfs, root, request, &change, &mut edit)?;
+    Ok(edit)
 }
 
 fn edit_of(analysis: &Analysis, vfs: &Vfs, change: SourceChange) -> Result<MoveEdit> {
@@ -191,6 +194,7 @@ fn edit_of(analysis: &Analysis, vfs: &Vfs, change: SourceChange) -> Result<MoveE
     Ok(MoveEdit { files, ..Default::default() })
 }
 
+mod repair;
 pub(crate) mod transfer;
 mod write;
 pub(crate) use write::{ApplyFailure, apply_lock, synchronize, write_all};

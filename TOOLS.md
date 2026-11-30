@@ -273,7 +273,7 @@ Text edits (4):
 
 ### move_item
 
-Move a Rust item (fn, struct, enum, trait, const, static, type alias, …) into another **existing** module, with rust-analyzer's `move_item_to_module`: every reference in the workspace is rewritten, paths inside the item are re-spelled against its new home, a private neighbour the item uses is widened, and an import is added where a bare reference is left behind. Both ends are named by absolute path, as `use` spells them — there is no cursor, so a script or an agent can call it.
+Move a Rust item (fn, struct, enum, trait, const, static, type alias, …) into another **existing** module, with rust-analyzer's `move_item_to_module` plus source-side declaration checks: resolved references in the loaded Cargo context are rewritten, paths inside the item are re-spelled against its new home, a private neighbour the item uses is widened, and an import is added where a bare reference is left behind. Both ends are named by absolute path, as `use` spells them — there is no cursor, so a script or an agent can call it.
 
 **Writes files only with `apply=true`.** Without it the edit is computed and reported, nothing is written.
 
@@ -283,7 +283,9 @@ With `apply=true`:
 - **Seen before a successful answer.** A write failure invalidates the cached analysis so the next request loads the actual disk contents. If synchronization fails after writing, the error reports the written paths and invalidation; the files stay written. On success, the analysis takes the written texts in before the call returns, so the next `move_item` — a batch of moves into one file — is computed against the text this one wrote. (A file rewritten twice within the kernel's timestamp tick keeps its stamp; such files are compared by text and patched in directly: `taken_in_directly`.)
 - No file is created, moved or deleted. The destination module must exist; create it (file and `mod` line) first — the daemon sees new files by itself.
 
-Imports are added with rust-analyzer's default settings (`imports.granularity.group = crate`, `imports.prefix = crate`, grouped). Proc macros are not expanded in the daemon's analysis; a reference that exists only inside an attribute macro's expansion is not rewritten.
+Imports are added with rust-analyzer's default settings (`imports.granularity.group = crate`, `imports.prefix = crate`, grouped). Source-side checks supplement references in unit tests, bins, integration tests and examples. An intra-crate type move retains field visibility domains with explicit `pub(in …)` paths when the destination lies inside them; a move requiring broader field access is refused until the caller makes that visibility explicit.
+
+Declarative macro inputs are checked by declaration identity. A shared `macro_rules!` body is changed only when all its local invocations agree on the referenced definition; uninstantiated, exported or ambiguous bodies that may refer to the item are refused before writing. Macro metavariable paths are refused when a repair would be needed. Proc macros are not expanded in the daemon's analysis: a potentially affected opaque input is refused, while references generated only by a proc macro are outside coverage. Inactive Cargo configurations and arbitrary generated code are not a completeness guarantee; compile and test the affected targets after applying.
 
 The call is never repeated by the client relay on a new daemon (it writes files). After losing a response, inspect the source tree and query its current definitions before issuing a new apply: the operation has no idempotency token or exactly-once guarantee. The project is loaded `Full` if it is not already.
 
@@ -317,11 +319,11 @@ Errors: rust-analyzer declining (`rust-analyzer refused to move …: <reason>` �
 
 ### rename_crate
 
-Rename a workspace crate in Rust source, with rust-analyzer's `rename_crate`: every reference to it by its lib name in paths and `use` items across the workspace becomes the new name (text inside comments and strings is not touched). **`.rs` files only** — the package's `Cargo.toml`, the dependents' manifests, the package directory and `Cargo.lock` are the caller's; after the caller rewrites the manifests, the daemon reloads the workspace by itself at the next query.
+Rename a workspace crate in Rust source, with rust-analyzer's `rename_crate` plus the same source-side checks as `move_item`: resolved references to it by its lib name in paths and `use` items across the workspace becomes the new name (text inside comments and strings is not touched). **`.rs` files only** — the package's `Cargo.toml`, the dependents' manifests, the package directory and `Cargo.lock` are the caller's; after the caller rewrites the manifests, the daemon reloads the workspace by itself at the next query.
 
 `crate_name` is the lib name as `use` spells it (`my_crate`, not `my-crate`). A package whose bin shares the name is told apart by the lib; two packages with libs of the same name are refused.
 
-`apply`, checked writing with recovery, the answer and the errors are as for [`move_item`](#move_item). On a large workspace the edit can take minutes and touch hundreds of files.
+`apply`, checked writing with recovery, macro coverage/refusals, the answer and the errors are as for [`move_item`](#move_item). On a large workspace the edit can take minutes and touch hundreds of files.
 
 **Parameters:**
 | Name | Type | Required | Description |

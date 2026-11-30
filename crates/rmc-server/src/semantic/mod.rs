@@ -3187,10 +3187,10 @@ impl SemanticService {
         project_path: &Path,
         request: &mover::MoverRequest,
     ) -> Result<mover::MoveEdit> {
-        self.with_project(project_path, LoadKind::Full, |root, analysis, vfs, _| {
+        self.with_project(project_path, LoadKind::Full, |root, analysis, vfs, indexes| {
             match request {
                 mover::MoverRequest::Transfer(request) => mover::transfer::compute(root, request),
-                _ => mover::compute(analysis, vfs, request),
+                _ => mover::compute(analysis, indexes.db, vfs, root, request),
             }
         })
     }

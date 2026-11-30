@@ -155,8 +155,9 @@ def main():
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--scratch', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--cases', nargs='+', choices=['references', 'proc_macros', 'target_references', 'private_fields', 'rename_crate', 'targets'],
-                        default=['references', 'proc_macros', 'target_references', 'private_fields', 'rename_crate', 'targets'])
+    parser.add_argument('--cases', nargs='+', choices=['references', 'proc_macros', 'target_references', 'private_fields', 'rename_crate', 'rename_declarative', 'targets'],
+                        default=['references', 'proc_macros', 'target_references', 'private_fields', 'rename_crate', 'rename_declarative', 'targets'])
+    parser.add_argument('--assert-fixed', action='store_true', help='Fail on semantic regressions; require opaque proc-macro refusal before writing')
     args = parser.parse_args()
     args.scratch.mkdir(parents=True, exist_ok=True)
     report = {'cases': {}}
@@ -202,7 +203,7 @@ pub fn bar() -> u32 { 8 }
                     symbol = 'Sample' if case == 'private_fields' else 'foo'
                     result['definition'] = client.tool('find_definition', root, symbol_name=symbol, exact=True)
                     result['references'] = client.tool('find_references', root, symbol_name=symbol, exact=True)
-                    if case == 'rename_crate':
+                    if case in ['rename_crate', 'rename_declarative']:
                         operation = 'rename_crate'
                         arguments = {'crate_name': 'base', 'new_name': 'renamed_base', 'show_edits': True}
                     else:
@@ -214,11 +215,19 @@ pub fn bar() -> u32 { 8 }
                     result['preview'] = client.tool(operation, root, **arguments)
                     assert all(p.read_bytes() == before[str(p)] for p in root.rglob('*.rs')), 'preview wrote a file'
                     result['apply'] = client.tool(operation, root, **arguments, apply=True)
+                    if args.assert_fixed and case in ['proc_macros', 'rename_crate']:
+                        for phase in ['preview', 'apply']:
+                            response = result[phase]
+                            assert response.get('error', {}).get('code') == -32602, response
+                            assert 'macro' in response['error']['message'], response
+                        assert all(p.read_bytes() == before[str(p)] for p in root.rglob('*.rs')), 'refused operation wrote a file'
+                        print(case, 'opaque macro refused without writes', flush=True)
+                        continue
                     preview, applied = mover_result(result['preview']), mover_result(result['apply'])
                     assert not preview['written'] and not preview['applied'], 'preview claims a write'
                     assert applied['applied'] and applied['written'], 'apply did not write'
                     assert preview['changed'] == applied['changed'], 'preview and apply edits differ'
-                    if case == 'rename_crate':
+                    if case in ['rename_crate', 'rename_declarative']:
                         # Manifests are explicitly the caller's part of crate rename.
                         manifest = root / 'base/Cargo.toml'
                         manifest.write_text(manifest.read_text().replace('name = "base"', 'name = "renamed_base"'))
@@ -227,15 +236,17 @@ pub fn bar() -> u32 { 8 }
                         command = ('test', '-p', 'renamed_base', '-p', 'consumer', '--all-targets', '--all-features')
                     result['after_sources'] = {str(p.relative_to(root)): p.read_text() for p in root.rglob('*.rs')}
                     result['after'] = compile_fixture(root, env, *command)
+                    if args.assert_fixed:
+                        assert result['after']['code'] == 0, result['after']['output']
                     result['next_definition'] = client.tool('find_definition', root, symbol_name=symbol, exact=True)
-                    crate = 'renamed_base' if case == 'rename_crate' else 'base'
+                    crate = 'renamed_base' if case in ['rename_crate', 'rename_declarative'] else 'base'
                     result['second_move'] = client.tool('move_item', root, item=f'{crate}::source::bar',
                                                         destination=f'{crate}::destination', apply=True)
                     result['second_sources'] = {str(p.relative_to(root)): p.read_text() for p in (root / 'base/src').glob('*.rs')}
                     assert mover_result(result['second_move'])['written'], 'second move did not write'
                     destination = result['second_sources']['base/src/destination.rs']
                     assert 'fn bar()' in destination, 'second move lost the item'
-                    if case not in ['rename_crate', 'private_fields']:
+                    if case not in ['rename_crate', 'rename_declarative', 'private_fields']:
                         assert 'fn foo()' in destination, 'second move overwrote the first'
                     result['missing_item'] = client.tool('move_item', root)
                     result['module'] = client.tool('move_item', root, item='base::source', destination='base::destination')
@@ -251,11 +262,16 @@ pub fn bar() -> u32 { 8 }
                     result['embedded'] = client.tool('move_item', root, **arguments)
                     write(root, '.cargo/config.toml', '[build]\ntarget = "x86_64-unknown-linux-gnu"\n')
                     result['host_definition'] = client.tool('find_definition', root, symbol_name='HostOnly', exact=True)
+                    host_before = (root / 'src/main.rs').read_bytes()
                     result['host_preview'] = client.tool('move_item', root, **arguments)
+                    assert (root / 'src/main.rs').read_bytes() == host_before, 'host preview wrote a file'
                     result['host_apply'] = client.tool('move_item', root, **arguments, apply=True)
                     assert mover_result(result['host_apply'])['written'], 'host move did not write'
+                    assert mover_result(result['host_preview'])['changed'] == mover_result(result['host_apply'])['changed'], 'host preview/apply differ'
                     result['after_source'] = (root / 'src/main.rs').read_text()
-                    result['host_check'] = compile_fixture(root, env, 'check', '-p', 'dual', '--bin', 'dual')
+                    result['host_check'] = compile_fixture(root, env, 'test', '-p', 'dual', '--all-targets')
+                    if args.assert_fixed:
+                        assert result['host_check']['code'] == 0, result['host_check']['output']
                     print('targets', 'host check', result['host_check']['code'], flush=True)
         finally:
             if client:
