@@ -6365,7 +6365,7 @@ path = "src/lib.rs"
         for dir in &dirs {
             service.insert_test_project_fast(dir.path().to_path_buf());
         }
-        let kept = loaded(&service)[0].clone();
+        let kept = service.registry().projects.keys().next().unwrap().clone();
         assert!(service.registry().evict_to_capacity(&kept).is_empty());
         assert_eq!(
             service.project_count(),

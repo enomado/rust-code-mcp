@@ -179,7 +179,7 @@ fn library_use_census() {
 
     let rss_start = rss_mib();
     let at = Instant::now();
-    let (mut host, vfs, _layout) = super::loader::load_project_full(&root).unwrap();
+    let (mut host, vfs, _layout) = super::loader::load_project_for_target(&root, true, None).unwrap();
     let load = at.elapsed();
     let rss_loaded = rss_mib();
     let files = super::position::project_rust_files(host.raw_database(), &vfs, &root);
