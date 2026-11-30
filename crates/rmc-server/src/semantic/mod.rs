@@ -3261,6 +3261,15 @@ impl SemanticService {
         result: Result<Vec<PathBuf>, mover::ApplyFailure>,
     ) -> Result<MoverOutcome> {
         let result = result.and_then(|written| {
+            // A crate relocation intentionally leaves Cargo.toml to the client.
+            // Until that plan is written, metadata still points at the old directory.
+            // Drop the old graph now and load the completed tree on the next query.
+            if matches!(request, mover::MoverRequest::Transfer(request) if request.skip_manifests)
+                && (!edit.resources.is_empty() || !edit.directories.is_empty())
+            {
+                self.clear_project(project_path);
+                return Ok((written, 0));
+            }
             // File additions/removals and binary assets need a fresh source-root
             // graph; do not feed removed or non-Rust files to the text refresh.
             mover::synchronize(|| {

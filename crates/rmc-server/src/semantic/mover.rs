@@ -451,6 +451,40 @@ mod tests {
     }
 
     #[test]
+    fn a_crate_relocation_leaves_manifest_completion_to_the_client() {
+        let _analysis = holding_an_analysis();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        workspace(root);
+        let service = SemanticService::new();
+        let request = MoverRequest::Transfer(transfer::Request {
+            modules: false,
+            moves: vec![transfer::Pair {
+                source: root.join("base").to_string_lossy().into_owned(),
+                destination: root.join("nested/base").to_string_lossy().into_owned(),
+            }],
+            strings: true,
+            strict: true,
+            skip_manifests: true,
+        });
+        let outcome = service.run_mover(root, &request, true).expect("relocation before Cargo plan");
+        assert!(!outcome.written.is_empty());
+        assert!(!root.join("base").exists());
+        assert!(root.join("nested/base/src/a.rs").exists());
+        assert!(service.loaded_paths_for_test().is_empty(), "old graph must be invalidated");
+        // The client publishes its prevalidated manifest plan before another query.
+        let manifest = root.join("Cargo.toml");
+        let contents = fs::read_to_string(&manifest).unwrap();
+        fs::write(&manifest, contents.replace("\"base\"", "\"nested/base\"")).unwrap();
+        let user = root.join("app/Cargo.toml");
+        let contents = fs::read_to_string(&user).unwrap();
+        fs::write(&user, contents.replace("../base", "../nested/base")).unwrap();
+        service.run_mover(root, &move_item("base::a::foo", "base::b"), true)
+            .expect("next operation loads the relocated Cargo graph");
+        assert!(read(root, "nested/base/src/b.rs").contains("fn foo"));
+    }
+
+    #[test]
     fn a_sync_failure_reports_the_written_paths_and_the_next_request_reloads() {
         let _analysis = holding_an_analysis();
         let dir = tempfile::tempdir().unwrap();

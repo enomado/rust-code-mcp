@@ -2421,6 +2421,9 @@ missing dependency manifests. The caller owns Cargo dependency edits.
 inbound Markdown links. Already moved pairs (old absent, new present) repair
 paths in place. `strict` defaults to true and refuses unresolved paths before
 writing; `skip_manifests=true` leaves Cargo.toml edits to a Cargo-aware client.
+After a resource transfer with `skip_manifests`, cached analysis is invalidated
+without immediately running Cargo metadata: the client must finish its manifest
+plan before the next semantic request, which loads the completed graph.
 Symlinks, occupied destinations, overlapping/chained pairs and stale source
 bytes are refused. The shared apply uses the existing workspace/file lock
 anchors, checked originals, exclusive staging and recoverable rollback, with
