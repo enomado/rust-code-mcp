@@ -55,13 +55,16 @@ use tokio::time::{Instant, MissedTickBehavior};
 /// Repeated after the first call wrote them, the second would be computed on
 /// the moved code — a refusal at best, a second edit at worst. Their dry runs
 /// are not repeated either: the relay sees the tool, not its `apply`.
-pub(super) const STATE_CHANGING_TOOLS: [&str; 6] = [
+pub(super) const STATE_CHANGING_TOOLS: [&str; 9] = [
     "index_codebase",
     "clear_cache",
     "clear_runtime",
     "build_hypergraph",
     "move_item",
     "rename_crate",
+    "mod_mv",
+    "file_mv",
+    "item_mv",
 ];
 
 /// How many consecutive connections may die without delivering a single line

@@ -429,6 +429,14 @@ pub(crate) async fn mover_with_semantic(
         "request": described,
         "applied": apply,
         "changed": changed,
+        "resources": outcome.edit.resources.iter().map(|r| serde_json::json!({
+            "path":r.path, "operation":if r.before.is_none() { "create" } else if r.after.is_none() { "delete" } else { "replace" },
+            "bytes_before":r.before.as_ref().map(Vec::len), "bytes_after":r.after.as_ref().map(Vec::len),
+            "contents":if show_edits { r.after.as_ref().and_then(|b| std::str::from_utf8(b).ok()) } else { None },
+        })).collect::<Vec<_>>(),
+        "moves": outcome.edit.moves,
+        "directories": outcome.edit.directories,
+        "notes": outcome.edit.notes,
         "written": outcome.written,
         "taken_in_directly": outcome.taken_in_directly,
     });

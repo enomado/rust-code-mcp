@@ -3187,8 +3187,11 @@ impl SemanticService {
         project_path: &Path,
         request: &mover::MoverRequest,
     ) -> Result<mover::MoveEdit> {
-        self.with_project(project_path, LoadKind::Full, |_, analysis, vfs, _| {
-            mover::compute(analysis, vfs, request)
+        self.with_project(project_path, LoadKind::Full, |root, analysis, vfs, _| {
+            match request {
+                mover::MoverRequest::Transfer(request) => mover::transfer::compute(root, request),
+                _ => mover::compute(analysis, vfs, request),
+            }
         })
     }
 
@@ -3212,7 +3215,7 @@ impl SemanticService {
                 .map_err(|error| mover::ApplyFailure::new(format!("{error:#}")))?)
         } else { None };
         let edit = self.mover_edit(project_path, request)?;
-        if !apply || edit.files.is_empty() {
+        if !apply || (edit.files.is_empty() && edit.resources.is_empty() && edit.directories.is_empty()) {
             return Ok(MoverOutcome {
                 edit,
                 written: Vec::new(),
@@ -3235,7 +3238,15 @@ impl SemanticService {
         result: Result<Vec<PathBuf>, mover::ApplyFailure>,
     ) -> Result<MoverOutcome> {
         let result = result.and_then(|written| {
-            mover::synchronize(|| self.take_in_written(project_path, &written))
+            // File additions/removals and binary assets need a fresh source-root
+            // graph; do not feed removed or non-Rust files to the text refresh.
+            mover::synchronize(|| {
+                let refresh_paths: Vec<_> = if edit.resources.is_empty() && edit.directories.is_empty() { written.clone() } else {
+                    self.clear_project(project_path);
+                    written.iter().filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "rs")).cloned().collect()
+                };
+                self.take_in_written(project_path, &refresh_paths)
+            })
                 .map(|taken_in| (written.clone(), taken_in))
                 .map_err(|error| {
                     let mut failure = mover::ApplyFailure::new(format!(
@@ -3244,6 +3255,15 @@ impl SemanticService {
                     failure.uncertain = edit.files.iter().filter(|file| {
                         std::fs::read_to_string(&file.path).ok().as_deref() != Some(file.after.as_str())
                     }).map(|file| file.path.clone()).collect();
+                    failure.uncertain.extend(edit.resources.iter().filter(|resource| {
+                        match (&resource.after, std::fs::symlink_metadata(&resource.path)) {
+                            (None, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => false,
+                            (Some(bytes), Ok(meta)) if meta.is_file() && !meta.file_type().is_symlink() => {
+                                std::fs::read(&resource.path).ok().as_ref() != Some(bytes)
+                            }
+                            _ => true,
+                        }
+                    }).map(|resource| resource.path.clone()));
                     failure.disk_state = if failure.uncertain.is_empty() { "applied" } else { "partial" };
                     failure.written = written;
                     failure

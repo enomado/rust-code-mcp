@@ -36,7 +36,7 @@ use rmcp::{
 use crate::tools::params::{
     AnalyzeComplexityParams, FileContentParams, FindDefinitionParams, FindReferencesParams,
     GetCallGraphParams, GetDependenciesParams, GetSimilarCodeParams, MoveItemParams,
-    RenameCrateParams, RenameSymbolParams, SearchParams,
+    RenameCrateParams, RenameSymbolParams, SearchParams, TransferParams,
 };
 
 /// Main tool router struct
@@ -48,6 +48,17 @@ pub struct SearchToolRouter {
 }
 
 impl SearchToolRouter {
+    async fn transfer(&self, params: TransferParams, modules: bool) -> Result<CallToolResult, McpError> {
+        let semantic = self.runtime.semantic();
+        crate::tools::endpoints::analysis::mover_with_semantic(
+            &semantic, &params.directory,
+            crate::semantic::mover::MoverRequest::Transfer(crate::semantic::mover::transfer::Request {
+                modules, moves:params.moves, strings:params.strings.unwrap_or(true),
+                strict:params.strict.unwrap_or(true), skip_manifests:params.skip_manifests.unwrap_or(false),
+            }), params.apply.unwrap_or(false), params.show_edits.unwrap_or(false),
+        ).await
+    }
+
     pub fn new() -> Self {
         Self {
             tool_router: Self::tool_router(),
@@ -210,6 +221,21 @@ impl SearchToolRouter {
             show_edits.unwrap_or(false),
         )
         .await
+    }
+
+    #[tool(description = "Move Rust file modules with their subtrees, including across crates, or extract and move an inline module. Plans mod declarations, grouped imports, workspace references, attribute strings and relative paths together. Creates missing parents. Preview by default; apply=true physically transfers files and stages resource paths in Git. Cargo dependency changes are reported as CROSS-CRATE for the caller. Details: TOOLS.md.")]
+    async fn mod_mv(&self, Parameters(params): Parameters<TransferParams>) -> Result<CallToolResult, McpError> {
+        self.transfer(params, true).await
+    }
+
+    #[tool(description = "Move files/directories in a batch and rebase relative paths, include_* paths, CARGO_MANIFEST_DIR expressions and inbound Markdown links. Rust module identifiers are handled by mod_mv instead. Already moved pairs repair paths in place. Preview by default; strict=true refuses unresolved paths before any write. skip_manifests=true leaves Cargo.toml to ra_crate_mv. Details: TOOLS.md.")]
+    async fn file_mv(&self, Parameters(params): Parameters<TransferParams>) -> Result<CallToolResult, McpError> {
+        self.transfer(params, false).await
+    }
+
+    #[tool(description = "Move a Rust item using the semantic move_item implementation and the shared checked apply. Both item and destination are Rust paths. Preview by default; apply=true writes the plan. Details: TOOLS.md.")]
+    async fn item_mv(&self, Parameters(params): Parameters<MoveItemParams>) -> Result<CallToolResult, McpError> {
+        self.move_item(Parameters(params)).await
     }
 
     /// Rename a workspace crate in `.rs` files (writes files only with apply=true)

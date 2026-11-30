@@ -36,9 +36,10 @@
 //!
 //! # What it does not do
 //!
-//! No file is created, moved or deleted: rust-analyzer clears the file-system
-//! part of both changes, and one that has any is refused. Manifests, the
-//! package directory and the lock file of a crate rename are the caller's.
+//! The semantic item/crate operations write text only; a file-system edit
+//! returned by those operations is refused. Module/file transfers add checked
+//! resource transitions to the same plan and apply entry point. Cargo dependency
+//! edits and the lock file of a crate rename remain the caller's responsibility.
 
 use std::path::PathBuf;
 
@@ -51,6 +52,7 @@ use ra_ap_vfs::Vfs;
 /// spells them — there is no cursor.
 #[derive(Debug, Clone)]
 pub(crate) enum MoverRequest {
+    Transfer(transfer::Request),
     /// Move `item` (`krate::a::foo`) into the existing module `destination`
     /// (`krate::b`).
     MoveItem { item: String, destination: String },
@@ -63,6 +65,7 @@ impl MoverRequest {
     /// For logs and error text.
     pub(crate) fn describe(&self) -> String {
         match self {
+            MoverRequest::Transfer(request) => format!("{} {} transfer(s)", if request.modules { "mod_mv" } else { "file_mv" }, request.moves.len()),
             MoverRequest::MoveItem { item, destination } => {
                 format!("move `{item}` into `{destination}`")
             }
@@ -99,6 +102,10 @@ pub(crate) struct TextChange {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MoveEdit {
     pub files: Vec<FileRewrite>,
+    pub resources: Vec<transfer::Resource>,
+    pub directories: Vec<transfer::Directory>,
+    pub moves: Vec<transfer::Pair>,
+    pub notes: Vec<serde_json::Value>,
 }
 
 /// The start of every error that is rust-analyzer declining the request (a
@@ -125,6 +132,7 @@ pub(crate) fn compute(analysis: &Analysis, vfs: &Vfs, request: &MoverRequest) ->
     // `?` on the outer `Cancellable` keeps `Cancelled` in the error chain, so
     // a refresh landing under the query asks it again (`is_cancellation`).
     let change = match request {
+        MoverRequest::Transfer(_) => anyhow::bail!("transfer requests need the workspace root"),
         MoverRequest::MoveItem { item, destination } => {
             analysis.move_item_to_module(item, destination, &insert_use_config())?
         }
@@ -180,9 +188,10 @@ fn edit_of(analysis: &Analysis, vfs: &Vfs, change: SourceChange) -> Result<MoveE
         });
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(MoveEdit { files })
+    Ok(MoveEdit { files, ..Default::default() })
 }
 
+pub(crate) mod transfer;
 mod write;
 pub(crate) use write::{ApplyFailure, apply_lock, synchronize, write_all};
 

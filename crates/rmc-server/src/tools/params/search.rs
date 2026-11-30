@@ -91,6 +91,24 @@ pub(crate) struct RenameCrateParams {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct TransferParams {
+    #[schemars(description = "Absolute Cargo workspace directory")]
+    pub directory: String,
+    #[schemars(description = "Transfers planned together. Paths must be absolute; mod_mv also accepts a Rust module path as source to extract an inline module.")]
+    pub moves: Vec<crate::semantic::mover::transfer::Pair>,
+    #[serde(default)]
+    pub apply: Option<bool>,
+    #[serde(default)]
+    pub show_edits: Option<bool>,
+    #[schemars(description = "Rewrite Rust path strings in attributes. Default true; false reports suggestions.")]
+    pub strings: Option<bool>,
+    #[schemars(description = "Refuse unresolved filesystem paths before writing. Default true.")]
+    pub strict: Option<bool>,
+    #[schemars(description = "Leave Cargo.toml path edits to the caller (ra_crate_mv). Default false.")]
+    pub skip_manifests: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct GetDependenciesParams {
     #[schemars(description = "Path to the file to analyze")]
     pub file_path: String,

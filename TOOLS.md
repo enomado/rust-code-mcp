@@ -2347,3 +2347,41 @@ Call/TraitDispatch sites to the target from function bodies. Excludes function v
 ### `workspace_stats` (full)
 
 Workspace-wide counters: nodes by kind, items by ItemKind, bindings by BindingKind, declared-binding visibility breakdown, and pub_crate/total_items encapsulation ratio. In `visibility`, `module_private` is the canonical bucket for declarations visible only inside their declaring module; `pub_self` and `private` are retained compatibility aliases/legacy buckets and are explained in `visibility_notes`; `restricted_to` is for broader module-subtree restrictions such as `pub(super)` / `pub(in path)`.
+
+### `mod_mv`, `file_mv`, `item_mv`: checked transfer plans
+
+`mod_mv` and `file_mv` accept `directory` (absolute Cargo workspace), `moves`
+(an array of `{source, destination}`), `apply` and `show_edits`. Filesystem paths
+are absolute and confined to `directory`. `mod_mv` also accepts a Rust module
+path as a source, e.g. `base::commands::tests`, to extract an inline module and
+move it to the destination file. A preview writes nothing. The response extends
+`changed`/`written` with `resources` (create/delete/replace), physical `moves`,
+and `notes`. `show_edits` includes text and UTF-8 resource contents; binary
+resources are reported by size.
+
+Module transfers preserve declaration visibility, docs and attributes, create
+missing parents, move child directories and rewrite workspace paths including
+grouped imports and paths in macro token streams. `#[path]` declarations select
+the actual source file; their declared descendants travel with it without
+moving unrelated siblings. Inline extraction keeps `#[cfg(test)]` on the new
+`mod` declaration. These module reference rules are syntactic, inherited from
+the previous module mover; Cargo and tests remain the correctness oracle.
+`strings=false` reports Rust path-string suggestions instead of applying them.
+A `CROSS-CRATE` note reports back references, possible dependency cycles and
+missing dependency manifests. The caller owns Cargo dependency edits.
+
+`file_mv` handles batches of files/directories, co-moved links, `include_*`,
+`#[path]`, `CARGO_MANIFEST_DIR` expressions, static Python pathlib parents and
+inbound Markdown links. Already moved pairs (old absent, new present) repair
+paths in place. `strict` defaults to true and refuses unresolved paths before
+writing; `skip_manifests=true` leaves Cargo.toml edits to a Cargo-aware client.
+Symlinks, occupied destinations, overlapping/chained pairs and stale source
+bytes are refused. The shared apply uses the existing workspace/file lock
+anchors, checked originals, exclusive staging and recoverable rollback, with
+the same structured `ApplyFailure`. Explicit resource paths are staged in Git (including ignored destinations)
+without staging unrelated modifications. Directory membership is checked
+before publication, and empty descendants are preserved. Analysis is reloaded after resource changes.
+An applied-but-failed Git/analysis step must be inspected, never replayed.
+
+`item_mv` is an alias of the semantic `move_item`, with the same Rust-path
+parameters and apply. The server calls no legacy mover executable.

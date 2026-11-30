@@ -7201,6 +7201,7 @@ dependencies = [
  "mimalloc",
  "num_cpus",
  "parser",
+ "proc-macro2",
  "project-model",
  "rmc-config",
  "rmc-engine",
@@ -7210,14 +7211,17 @@ dependencies = [
  "rowan",
  "serde",
  "serde_json",
+ "syn 2.0.117",
  "syntax",
  "tantivy",
  "tempfile",
  "tokio",
+ "toml 0.9.10+spec-1.1.0",
  "tracing",
  "triomphe",
  "vfs",
  "vfs-notify",
+ "walkdir",
 ]
 
 [[package]]

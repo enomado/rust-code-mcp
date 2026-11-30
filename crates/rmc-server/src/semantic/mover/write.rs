@@ -78,6 +78,7 @@ pub(crate) fn apply_lock(project: &Path) -> Result<File> {
 }
 
 pub(crate) fn write_all(edit: &MoveEdit) -> Result<Vec<PathBuf>, ApplyFailure> {
+    if !edit.resources.is_empty() || !edit.directories.is_empty() { return super::transfer::write(edit); }
     write_with(edit, |from, to| std::fs::rename(from, to))
 }
 
@@ -202,7 +203,7 @@ mod tests {
             let path = root.join(name);
             fs::write(&path, "before").unwrap();
             FileRewrite { path, before: "before".into(), after: "after!".into(), changes: Vec::new() }
-        }).collect() }
+        }).collect(), ..Default::default() }
     }
 
     fn assert_clean(root: &Path) {
