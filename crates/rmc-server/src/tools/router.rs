@@ -35,8 +35,8 @@ use rmcp::{
 
 use crate::tools::params::{
     AnalyzeComplexityParams, FileContentParams, FindDefinitionParams, FindReferencesParams,
-    GetCallGraphParams, GetDependenciesParams, GetSimilarCodeParams, RenameSymbolParams,
-    SearchParams,
+    GetCallGraphParams, GetDependenciesParams, GetSimilarCodeParams, MoveItemParams,
+    RenameCrateParams, RenameSymbolParams, SearchParams,
 };
 
 /// Main tool router struct
@@ -183,6 +183,59 @@ impl SearchToolRouter {
             file_path.as_deref(),
             line,
             column,
+        )
+        .await
+    }
+
+    /// Move an item into another module (writes files only with apply=true)
+    #[tool(
+        description = "Move a Rust item into another existing module with rust-analyzer, rewriting every reference. Both ends are absolute paths (`my_crate::a::foo` into `my_crate::b`). Writes only with apply=true, all files or none. Answer: JSON with the changed files. Details: TOOLS.md."
+    )]
+    async fn move_item(
+        &self,
+        Parameters(MoveItemParams {
+            directory,
+            item,
+            destination,
+            apply,
+            show_edits,
+        }): Parameters<MoveItemParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let semantic = self.runtime.semantic();
+        crate::tools::endpoints::analysis::mover_with_semantic(
+            &semantic,
+            &directory,
+            crate::semantic::mover::MoverRequest::MoveItem { item, destination },
+            apply.unwrap_or(false),
+            show_edits.unwrap_or(false),
+        )
+        .await
+    }
+
+    /// Rename a workspace crate in `.rs` files (writes files only with apply=true)
+    #[tool(
+        description = "Rename a workspace crate (lib name as `use` spells it) in `.rs` files with rust-analyzer; manifests, directory and Cargo.lock are the caller's. Writes only with apply=true, all files or none. Answer: JSON with the changed files. Details: TOOLS.md."
+    )]
+    async fn rename_crate(
+        &self,
+        Parameters(RenameCrateParams {
+            directory,
+            crate_name,
+            new_name,
+            apply,
+            show_edits,
+        }): Parameters<RenameCrateParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let semantic = self.runtime.semantic();
+        crate::tools::endpoints::analysis::mover_with_semantic(
+            &semantic,
+            &directory,
+            crate::semantic::mover::MoverRequest::RenameCrate {
+                crate_name,
+                new_name,
+            },
+            apply.unwrap_or(false),
+            show_edits.unwrap_or(false),
         )
         .await
     }

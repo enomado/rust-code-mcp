@@ -12,6 +12,8 @@ Complete reference for all MCP tools provided by rust-code-mcp.
 | [`find_definition`](#find_definition) | Analysis | Locate symbol definitions by name |
 | [`find_references`](#find_references) | Analysis | Find all usages of a symbol by name |
 | [`rename_symbol`](#rename_symbol) | Analysis | Preview renaming a symbol project-wide (no files modified) |
+| [`move_item`](#move_item) | Analysis | Move an item into another module; writes files with `apply=true` |
+| [`rename_crate`](#rename_crate) | Analysis | Rename a workspace crate in `.rs` files; writes with `apply=true` |
 | [`get_dependencies`](#get_dependencies) | Analysis | List imports for a file |
 | [`get_call_graph`](#get_call_graph) | Analysis | Show function call relationships |
 | [`analyze_complexity`](#analyze_complexity) | Analysis | Calculate code complexity metrics |
@@ -266,6 +268,69 @@ Text edits (4):
   /path/to/project/src/indexing/indexer_core.rs:64:30-64:40 → "parse_source_file"
   /path/to/project/src/indexing/indexer_core.rs:88:23-88:33 → "parse_source_file"
 ```
+
+---
+
+### move_item
+
+Move a Rust item (fn, struct, enum, trait, const, static, type alias, …) into another **existing** module, with rust-analyzer's `move_item_to_module`: every reference in the workspace is rewritten, paths inside the item are re-spelled against its new home, a private neighbour the item uses is widened, and an import is added where a bare reference is left behind. Both ends are named by absolute path, as `use` spells them — there is no cursor, so a script or an agent can call it.
+
+**Writes files only with `apply=true`.** Without it the edit is computed and reported, nothing is written.
+
+With `apply=true`:
+
+- **All or nothing.** Every file is checked against the text the edit was computed on (the analysis's text, not a second read of the disk); one that changed meanwhile refuses the whole edit — `file changed while preparing the edit`, nothing written. Files are staged beside themselves and renamed over the originals; a symbolic link is refused.
+- **Seen before the answer.** The analysis takes the written texts in before the call returns, so the next `move_item` — a batch of moves into one file — is computed against the text this one wrote. (A file rewritten twice within the kernel's timestamp tick keeps its stamp; such files are compared by text and patched in directly: `taken_in_directly`.)
+- No file is created, moved or deleted. The destination module must exist; create it (file and `mod` line) first — the daemon sees new files by itself.
+
+Imports are added with rust-analyzer's default settings (`imports.granularity.group = crate`, `imports.prefix = crate`, grouped). Proc macros are not expanded in the daemon's analysis; a reference that exists only inside an attribute macro's expansion is not rewritten.
+
+The call is never repeated by the client relay on a new daemon (it writes files). The project is loaded `Full` if it is not already.
+
+**Parameters:**
+| Name | Type | Required | Description |
+|------|------|----------|-------------|
+| `directory` | string | Yes | Project root directory containing Cargo.toml (absolute) |
+| `item` | string | Yes | Absolute path of the item: `my_crate::a::foo` |
+| `destination` | string | Yes | Absolute path of an existing module: `my_crate::b` |
+| `apply` | boolean | No | Write the files (default `false`) |
+| `show_edits` | boolean | No | Include every text edit (`line`, `deleted`, `inserted`) per file (default `false`) |
+
+**Returns:** JSON —
+```json
+{
+  "request": "move `my_crate::a::foo` into `my_crate::b`",
+  "applied": true,
+  "changed": [
+    {"path": "/path/to/project/src/a.rs", "edits": 1},
+    {"path": "/path/to/project/src/b.rs", "edits": 1},
+    {"path": "/path/to/project/src/lib.rs", "edits": 1}
+  ],
+  "written": ["/path/to/project/src/a.rs", "/path/to/project/src/b.rs", "/path/to/project/src/lib.rs"],
+  "taken_in_directly": 0
+}
+```
+
+Errors: rust-analyzer declining (`rust-analyzer refused to move …: <reason>` — a path naming no item, a name already taken in the destination) and a changed file are `invalid_params`.
+
+---
+
+### rename_crate
+
+Rename a workspace crate in Rust source, with rust-analyzer's `rename_crate`: every reference to it by its lib name in paths and `use` items across the workspace becomes the new name (text inside comments and strings is not touched). **`.rs` files only** — the package's `Cargo.toml`, the dependents' manifests, the package directory and `Cargo.lock` are the caller's; after the caller rewrites the manifests, the daemon reloads the workspace by itself at the next query.
+
+`crate_name` is the lib name as `use` spells it (`my_crate`, not `my-crate`). A package whose bin shares the name is told apart by the lib; two packages with libs of the same name are refused.
+
+`apply`, all-or-nothing writing, the answer and the errors are as for [`move_item`](#move_item). On a large workspace the edit can take minutes and touch hundreds of files.
+
+**Parameters:**
+| Name | Type | Required | Description |
+|------|------|----------|-------------|
+| `directory` | string | Yes | Project root directory containing Cargo.toml (absolute) |
+| `crate_name` | string | Yes | Current lib name |
+| `new_name` | string | Yes | New lib name |
+| `apply` | boolean | No | Write the files (default `false`) |
+| `show_edits` | boolean | No | Include every text edit per file (default `false`) |
 
 ---
 

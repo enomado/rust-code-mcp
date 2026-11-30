@@ -59,6 +59,38 @@ pub(crate) struct RenameSymbolParams {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct MoveItemParams {
+    #[schemars(description = "Project root directory containing Cargo.toml (absolute)")]
+    pub directory: String,
+    #[schemars(description = "Absolute Rust path of the item to move, as `use` spells it: `my_crate::a::foo`")]
+    pub item: String,
+    #[schemars(description = "Absolute Rust path of an existing module to move it into: `my_crate::b`")]
+    pub destination: String,
+    #[schemars(description = "Write the files. Default false: compute the edit and report it, writing nothing.")]
+    #[serde(default)]
+    pub apply: Option<bool>,
+    #[schemars(description = "Include every text edit (line, deleted, inserted) in the answer. Default false: files and edit counts only.")]
+    #[serde(default)]
+    pub show_edits: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct RenameCrateParams {
+    #[schemars(description = "Project root directory containing Cargo.toml (absolute)")]
+    pub directory: String,
+    #[schemars(description = "Current lib name of the workspace crate, as `use` spells it (`my_crate`, not `my-crate`)")]
+    pub crate_name: String,
+    #[schemars(description = "New lib name")]
+    pub new_name: String,
+    #[schemars(description = "Write the files. Default false: compute the edit and report it, writing nothing.")]
+    #[serde(default)]
+    pub apply: Option<bool>,
+    #[schemars(description = "Include every text edit (line, deleted, inserted) in the answer. Default false: files and edit counts only.")]
+    #[serde(default)]
+    pub show_edits: Option<bool>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct GetDependenciesParams {
     #[schemars(description = "Path to the file to analyze")]
     pub file_path: String,

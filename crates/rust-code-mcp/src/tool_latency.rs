@@ -99,7 +99,13 @@ const WRITER_TOOLS: &[&str] = &[
 
 /// Tools that run on a rust-analyzer project: a load of their own workspace
 /// during the call is the call's cost.
-const ANALYSIS_TOOLS: &[&str] = &["find_definition", "find_references", "rename_symbol"];
+const ANALYSIS_TOOLS: &[&str] = &[
+    "find_definition",
+    "find_references",
+    "rename_symbol",
+    "move_item",
+    "rename_crate",
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {

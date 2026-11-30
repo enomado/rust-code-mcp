@@ -379,6 +379,78 @@ pub(crate) async fn rename_symbol_with_semantic(
     Ok(CallToolResult::success(vec![Content::text(out)]))
 }
 
+/// Run a mover request (`move_item`, `rename_crate`) and answer with JSON:
+///
+/// ```json
+/// {"request": "move `a::foo` into `a::b`", "applied": true,
+///  "changed": [{"path": "/abs/src/b.rs", "edits": 1}],
+///  "written": ["/abs/src/b.rs"], "taken_in_directly": 0}
+/// ```
+///
+/// `changed` lists the files the edit touches whether or not it was applied;
+/// `written` the ones on disk now (empty without `apply`). With `show_edits`
+/// each changed file also carries its `changes` (`line`, `deleted`,
+/// `inserted`). JSON rather than prose because the main callers are scripts
+/// (the crate mover needs the file list) and an agent reads it as well.
+pub(crate) async fn mover_with_semantic(
+    semantic: &Arc<SemanticService>,
+    directory: &str,
+    request: crate::semantic::mover::MoverRequest,
+    apply: bool,
+    show_edits: bool,
+) -> Result<CallToolResult, McpError> {
+    let project_path = Path::new(directory);
+    validate_cargo_project_directory(project_path)?;
+    let project = project_path.to_path_buf();
+    let described = request.describe();
+    let outcome = with_semantic(semantic, "mover", move |service| {
+        service
+            .run_mover(&project, &request, apply)
+            .map_err(mover_mcp_error)
+    })
+    .await?;
+
+    let changed: Vec<serde_json::Value> = outcome
+        .edit
+        .files
+        .iter()
+        .map(|file| {
+            let mut entry = serde_json::json!({
+                "path": file.path,
+                "edits": file.changes.len(),
+            });
+            if show_edits {
+                entry["changes"] = serde_json::json!(file.changes);
+            }
+            entry
+        })
+        .collect();
+    let answer = serde_json::json!({
+        "request": described,
+        "applied": apply,
+        "changed": changed,
+        "written": outcome.written,
+        "taken_in_directly": outcome.taken_in_directly,
+    });
+    Ok(CallToolResult::success(vec![Content::text(
+        serde_json::to_string_pretty(&answer).expect("a JSON value serializes"),
+    )]))
+}
+
+/// The caller's mistake (rust-analyzer declined: no such item, name taken; a
+/// file changed under the edit) is `invalid_params`; anything else is the
+/// mover's own failure.
+fn mover_mcp_error(error: anyhow::Error) -> McpError {
+    let message = format!("{error:#}");
+    if message.starts_with(crate::semantic::mover::REFUSED)
+        || message.contains("file changed while preparing the edit")
+    {
+        McpError::invalid_params(message, None)
+    } else {
+        McpError::internal_error(message, None)
+    }
+}
+
 fn rename_mcp_error(error: anyhow::Error) -> McpError {
     let message = format!("Rename failed: {}", error);
 

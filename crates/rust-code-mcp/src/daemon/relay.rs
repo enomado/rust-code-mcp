@@ -50,11 +50,18 @@ use tokio::time::{Instant, MissedTickBehavior};
 ///
 /// `state_changing_tools_exist` checks every name here against the server's
 /// tool list, so a rename cannot silently make a mutating tool retryable.
-pub(super) const STATE_CHANGING_TOOLS: [&str; 4] = [
+///
+/// The movers (`move_item`, `rename_crate`) write the caller's source files.
+/// Repeated after the first call wrote them, the second would be computed on
+/// the moved code — a refusal at best, a second edit at worst. Their dry runs
+/// are not repeated either: the relay sees the tool, not its `apply`.
+pub(super) const STATE_CHANGING_TOOLS: [&str; 6] = [
     "index_codebase",
     "clear_cache",
     "clear_runtime",
     "build_hypergraph",
+    "move_item",
+    "rename_crate",
 ];
 
 /// How many consecutive connections may die without delivering a single line

@@ -6,6 +6,7 @@
 mod gc_soundness;
 pub mod load_gate;
 mod loader;
+pub(crate) mod mover;
 /// Pricing an LRU capacity at both ends — bytes handed back against the time the
 /// next query pays for them. Measurement only, so it ships with the tests.
 #[cfg(test)]
@@ -1513,6 +1514,17 @@ fn evict_when_idle(slot: &ProjectSlot) -> bool {
     use ra_ap_ide_db::base_db::salsa::Database as _;
     ctx.host.raw_database_mut().trigger_lru_eviction();
     true
+}
+
+/// What [`SemanticService::run_mover`] did.
+#[derive(Debug)]
+pub(crate) struct MoverOutcome {
+    pub edit: mover::MoveEdit,
+    /// The files written; empty for a dry run (or an edit with no files).
+    pub written: Vec<PathBuf>,
+    /// Of `written`, how many the refresh missed and were patched by text
+    /// ([`SemanticService::take_in_written`]).
+    pub taken_in_directly: usize,
 }
 
 /// A project [`SemanticService::refresh_in_background`] patched.
@@ -3166,6 +3178,121 @@ impl SemanticService {
                 new_name,
             )
         })
+    }
+
+    /// The edit of a mover request (`mover` module), computed on the
+    /// project's analysis; nothing is written.
+    pub(crate) fn mover_edit(
+        &self,
+        project_path: &Path,
+        request: &mover::MoverRequest,
+    ) -> Result<mover::MoveEdit> {
+        self.with_project(project_path, LoadKind::Full, |_, analysis, vfs, _| {
+            mover::compute(analysis, vfs, request)
+        })
+    }
+
+    /// A mover request from end to end: the edit, and with `apply` its files
+    /// written ([`mover::write_all`]) and taken into the project's database
+    /// ([`Self::take_in_written`]) before this returns — so the next request,
+    /// whoever sends it, is computed against the text written here.
+    ///
+    /// The write happens with no lock of the project held: the edit was
+    /// computed on a snapshot, and what keeps a change made since from being
+    /// overwritten is `write_all`'s check of every file against the text the
+    /// edit was computed on, not a lock nobody else's editor would take.
+    pub(crate) fn run_mover(
+        &self,
+        project_path: &Path,
+        request: &mover::MoverRequest,
+        apply: bool,
+    ) -> Result<MoverOutcome> {
+        let edit = self.mover_edit(project_path, request)?;
+        if !apply || edit.files.is_empty() {
+            return Ok(MoverOutcome {
+                edit,
+                written: Vec::new(),
+                taken_in_directly: 0,
+            });
+        }
+        let written = mover::write_all(&edit)?;
+        let taken_in_directly = self
+            .take_in_written(project_path, &written)
+            .with_context(|| {
+                format!(
+                    "the {} file(s) are written, but the analysis did not take them in",
+                    written.len()
+                )
+            })?;
+        tracing::info!(
+            "mover: {} in {}: {} file(s) written, {} taken in past the stamps",
+            request.describe(),
+            project_path.display(),
+            written.len(),
+            taken_in_directly
+        );
+        Ok(MoverOutcome {
+            edit,
+            written,
+            taken_in_directly,
+        })
+    }
+
+    /// Bring the project's database up to the files just `written`: the usual
+    /// refresh, then — for any of them whose text in the database still is
+    /// not the one on disk — a patch of exactly those. Returns how many needed
+    /// the patch.
+    ///
+    /// # Why more than the refresh
+    ///
+    /// The refresh sees an edit by its stamp (modification time and length).
+    /// The kernel stamps a write with a coarse clock (a few ms), so a file
+    /// rewritten twice inside one tick to the same length keeps its stamp, and
+    /// the refresh would call it unchanged — leaving the next move computed on
+    /// the text of the last-but-one: the defect this whole step exists for. A
+    /// written file is compared by its text instead.
+    pub(crate) fn take_in_written(&self, project_path: &Path, written: &[PathBuf]) -> Result<usize> {
+        let canonical = project_path.canonicalize()?;
+        let slot = self.slot_for(&canonical);
+        let _spoil = SpoilOnPanic(&slot);
+        let mut context = self.up_to_date(&canonical, &slot, LoadKind::Full)?;
+        let ctx = context.as_mut().expect("up_to_date leaves a context");
+        let stale: Vec<PathBuf> = {
+            // The snapshot is dropped before the patch below: a write to the
+            // database waits for every snapshot of it to go.
+            let analysis = ctx.host.analysis();
+            let vfs = read_vfs(&ctx.vfs);
+            let mut stale = Vec::new();
+            for path in written {
+                let disk = std::fs::read_to_string(path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                let vfs_path = VfsPath::new_real_path(path.to_string_lossy().into_owned());
+                let held = match vfs.file_id(&vfs_path) {
+                    Some((file_id, FileExcluded::No)) => Some(analysis.file_text(file_id)?),
+                    _ => None,
+                };
+                if held.as_deref() != Some(disk.as_str()) {
+                    stale.push(path.clone());
+                }
+            }
+            stale
+        };
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        let change = TreeChange {
+            edited: stale.clone(),
+            added: Vec::new(),
+            removed: Vec::new(),
+        };
+        apply_tree_change(ctx, &change)?;
+        for path in &stale {
+            match stamp_of(path) {
+                Some(stamp) => ctx.stamps.insert(path.clone(), stamp),
+                None => ctx.stamps.remove(path),
+            };
+        }
+        Ok(stale.len())
     }
 
     #[cfg(test)]
