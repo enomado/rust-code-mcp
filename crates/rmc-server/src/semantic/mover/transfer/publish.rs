@@ -60,7 +60,16 @@ fn prepare(edit: &MoveEdit, dirs: &mut Directories) -> Result<(Vec<fs::File>, Ve
     for directory in &edit.directories {
         ensure!(super::directory_entries(&directory.source)?.0 == directory.entries,
             "directory changed while preparing the edit: {}", directory.source.display());
-        ensure!(!directory.destination.exists(), "destination directory already exists");
+        ensure!(!directory.destination.exists() || (directory.merge && directory.destination.is_dir()
+            && !directory.destination.is_symlink()), "destination directory already exists");
+        for relative in &directory.subdirectories {
+            let path = directory.destination.join(relative);
+            for ancestor in path.ancestors() {
+                if let Ok(meta) = fs::symlink_metadata(ancestor) {
+                    ensure!(!meta.file_type().is_symlink() && meta.is_dir(), "invalid destination directory: {}", ancestor.display());
+                }
+            }
+        }
     }
     for resource in resources.values() {
         // Do not follow a symlink introduced after computation in a parent.

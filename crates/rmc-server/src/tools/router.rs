@@ -226,7 +226,7 @@ impl SearchToolRouter {
         .await
     }
 
-    #[tool(description = "Move Rust file modules with their subtrees, including across crates, or extract and move an inline module. Plans mod declarations, grouped imports, workspace references, attribute strings and relative paths together. Creates missing parents. Preview by default; apply=true physically transfers files and stages resource paths in Git. Cargo dependency changes are reported as CROSS-CRATE for the caller. Details: TOOLS.md.")]
+    #[tool(description = "Move Rust file modules with their subtrees, including across crates, merge mod.rs and its tree into another library root while preserving existing contents, or extract and move an inline module. Plans mod declarations, grouped imports, workspace references, attribute strings and relative paths together. Creates missing parents. Preview by default; apply=true physically transfers files and stages resource paths in Git. Cargo dependency changes are reported as CROSS-CRATE for the caller. Details: TOOLS.md.")]
     async fn mod_mv(&self, Parameters(params): Parameters<TransferParams>) -> Result<CallToolResult, McpError> {
         self.transfer(params, true).await
     }

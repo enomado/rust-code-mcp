@@ -37,6 +37,23 @@ pub fn answer() -> u32 { /* 🦀 */ source::answer() + child::value() + extra::v
     write(root, 'docs/manual.md', '[module](../base/src/source.rs) [asset](../base/src/source/asset.txt)\n')
 
 
+def root_fixture(root):
+    fixture(root)
+    write(root, 'base/src/lib.rs', 'pub mod state;\npub mod extra;\npub use crate::state::trajectory::answer;\n')
+    write(root, 'base/src/state/mod.rs', 'pub mod trajectory;\npub use trajectory::answer as reexported;\npub fn caller() -> u32 { trajectory::answer() }\n')
+    write(root, 'base/src/state/trajectory/mod.rs', '//! Trajectory docs.\npub mod a;\npub mod b;\npub use self::a::value as answer;\npub const TEXT: &str = include_str!("data.txt");\n')
+    write(root, 'base/src/state/trajectory/a.rs', 'pub fn value() -> u32 { super::b::VALUE }\npub(in crate::state::trajectory) fn local() {}\n')
+    write(root, 'base/src/state/trajectory/b.rs', 'pub const VALUE: u32 = 42;\npub fn back() -> u32 { crate::state::trajectory::a::value() }\n')
+    write(root, 'base/src/state/trajectory/data.txt', 'data\n')
+    (root / 'base/src/state/trajectory/empty/nested').mkdir(parents=True)
+    write(root, 'destination/src/lib.rs', '#![allow(dead_code)]\npub fn existing() {}\n')
+    write(root, 'consumer/src/lib.rs', '''pub use base::state::{trajectory::{self, b}, trajectory as tr};
+pub fn answer() -> u32 { /* 🦀 */ trajectory::answer() + tr::answer() + base::extra::value() }
+#[cfg(test)] mod tests { #[test] fn answer() { assert_eq!(super::answer(), 85); assert_eq!(super::b::back(), 42); assert_eq!(base::state::caller(), 42); assert_eq!(base::state::reexported(), 42); } }
+''')
+    write(root, 'docs/manual.md', '[module](../base/src/state/trajectory/mod.rs) [asset](../base/src/state/trajectory/data.txt)\n')
+
+
 def tree(root):
     return {str(p.relative_to(root)): p.read_bytes().hex() for p in root.rglob('*')
             if p.is_file() and '.git' not in p.parts and 'target' not in p.parts}
@@ -56,7 +73,7 @@ def main():
     parser.add_argument('--scratch', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--client-dir', type=Path, help='ra_move checkout: exercise mcp_move.py preview/apply')
-    parser.add_argument('--cases', nargs='+', default=['module', 'inline', 'batch', 'path', 'cross', 'files', 'item'])
+    parser.add_argument('--cases', nargs='+', default=['module', 'inline', 'batch', 'path', 'cross', 'files', 'item', 'root'])
     args = parser.parse_args()
     args.scratch.mkdir(parents=True, exist_ok=True)
     report = {}
@@ -110,6 +127,9 @@ def main():
                         pairs = [('base/src/custom/source.rs', 'base/src/target/source.rs')]
                     elif case == 'cross':
                         pairs = [('base/src/source.rs', 'destination/src/nested/source.rs')]
+                    elif case == 'root':
+                        root_fixture(root)
+                        pairs = [('base/src/state/trajectory/mod.rs', 'destination/src/lib.rs')]
                     elif case == 'files':
                         tool = 'file_mv'
                         write(root, 'base/tests/data/check.rs', 'const VALUE: &str = include_str!("./value.txt");\nconst OUTSIDE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../fixtures/value.txt"));\n#[test] fn value() { assert_eq!(VALUE.trim(), "data"); assert_eq!(OUTSIDE.trim(), "outside"); }\n')
@@ -130,9 +150,35 @@ def main():
                     # An untracked resource must be moved and tracked, too.
                     if case in ('module', 'batch', 'cross'):
                         write(root, 'base/src/source/untracked.bin', 'untracked\0resource')
+                    if case == 'root':
+                        write(root, 'base/src/state/trajectory/untracked.bin', 'untracked\0resource')
                     result['before_compile'] = run(['cargo', 'test', '--offline', '-q', '-p', 'base', '-p', 'destination', '-p', 'consumer'], root, env)
                     before = tree(root)
                     index_before = run(['git', 'status', '--porcelain'], root, env)
+                    if case == 'root':
+                        for path, bad in [('destination/src/lib.rs', 'pub mod a {}\n'),
+                                          ('destination/src/a.rs', '// occupied\n'),
+                                          ('destination/src/empty', '// occupied directory\n'),
+                                          ('base/src/state/trajectory/mod.rs', 'pub(super) fn hidden() {}\n')]:
+                            path = root / path
+                            original = path.read_bytes() if path.exists() else None
+                            path.write_text(bad)
+                            conflicted = tree(root)
+                            git_before = run(['git', 'status', '--porcelain'], root, env)
+                            refused = client.tool(tool, root, **arguments, apply=True)
+                            assert refused.get('error') or refused.get('result', {}).get('isError'), refused
+                            assert tree(root) == conflicted
+                            assert run(['git', 'status', '--porcelain'], root, env) == git_before
+                            if original is None:
+                                path.unlink()
+                            else:
+                                path.write_bytes(original)
+                        source = root / pairs[0][0]
+                        original = source.read_text()
+                        source.write_text(original + 'pub fn escape() -> u32 { crate::extra::value() }\n')
+                        cycle = mover_result(client.tool(tool, root, **arguments))
+                        assert any(n['kind'] == 'CROSS-CRATE' and n['cycle_risk'] and n['back_references'] for n in cycle['notes']), cycle
+                        source.write_text(original)
                     result['preview'] = client.tool(tool, root, **arguments)
                     preview = mover_result(result['preview'])
                     assert tree(root) == before, 'preview mutated sources'
@@ -158,6 +204,13 @@ def main():
                             if '::' not in a:
                                 assert not (root / a).exists(), f'source still exists: {a}'
                             run(['git', 'ls-files', '--error-unmatch', '--', b], root, env)
+                    if case == 'root':
+                        assert not (root / 'base/src/state/trajectory').exists()
+                        assert (root / 'destination/src/empty/nested').is_dir()
+                        assert (root / 'destination/src/lib.rs').read_text().startswith('//! Trajectory docs.')
+                        assert 'pub fn existing()' in (root / 'destination/src/lib.rs').read_text()
+                        assert 'destination as trajectory' in (root / 'consumer/src/lib.rs').read_text()
+                        run(['git', 'ls-files', '--error-unmatch', '--', 'destination/src/a.rs', 'destination/src/b.rs', 'destination/src/data.txt', 'destination/src/untracked.bin'], root, env)
                     result['after_compile'] = run(['cargo', 'test', '--offline', '-q', '-p', 'base', '-p', 'destination', '-p', 'consumer'], root, env)
                     result['after_check'] = run(['cargo', 'check', '--offline', '-q', '-p', 'base', '-p', 'destination', '-p', 'consumer'], root, env)
                     symbol = 'smoke' if case == 'inline' else 'value' if case in ('files', 'item') else 'answer'
@@ -165,6 +218,9 @@ def main():
                     assert 'error' not in result['next_query']
                     expected = 'base/src/target.rs' if case == 'item' else pairs[0][1] + '/check.rs' if case == 'files' else pairs[0][1]
                     assert expected in json.dumps(result['next_query']), 'next query did not see transferred source'
+                    if case == 'root':
+                        result['references'] = client.tool('find_references', root, symbol_name='back', exact=True)
+                        assert 'destination/src/b.rs' in json.dumps(result['references']), result['references']
                     if case == 'files':
                         result['done_preview'] = client.tool(tool, root, **arguments)
                         done = mover_result(result['done_preview'])

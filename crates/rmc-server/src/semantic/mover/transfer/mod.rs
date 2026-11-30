@@ -4,6 +4,7 @@
 
 mod core;
 mod publish;
+mod root;
 #[cfg(test)]
 mod tests;
 
@@ -53,6 +54,8 @@ pub(crate) struct Directory {
     pub destination: PathBuf,
     pub entries: Vec<PathBuf>,
     pub subdirectories: Vec<PathBuf>,
+    /// Only root extraction may merge into an existing destination directory.
+    pub merge: bool,
 }
 
 pub(crate) fn directory_entries(path: &Path) -> Result<(Vec<PathBuf>,Vec<PathBuf>)> {
@@ -77,6 +80,7 @@ struct Tree {
     notes: Vec<serde_json::Value>,
     directories: Vec<Directory>,
     origins: BTreeMap<PathBuf,PathBuf>,
+    root_merges: BTreeMap<PathBuf,PathBuf>,
 }
 
 fn entries(root: &Path) -> impl Iterator<Item = walkdir::DirEntry> {
@@ -131,13 +135,17 @@ impl Tree {
             let pair = pairs.iter().find(|p| !p.done && old.starts_with(&p.old))?;
             Some((old.clone(), table.map(old).unwrap(), pair))
         }).collect();
-        for (_, new, _) in &moved {
-            ensure!(targets.insert(new.clone()) && !self.now.contains_key(new) && !new.exists(),
+        for (old, new, _) in &moved {
+            ensure!(targets.insert(new.clone()) && (self.root_merges.get(old) == Some(new)
+                || (!self.now.contains_key(new) && fs::symlink_metadata(new).is_err())),
                 "destination already exists: {}", new.display());
         }
         for (old, new, _) in moved {
             let data = self.now.remove(&old).unwrap();
-            self.now.insert(new.clone(), data);
+            if self.root_merges.get(&old) == Some(&new) {
+                let merged = root::merge(std::str::from_utf8(&data)?, self.text(&new)?)?;
+                self.put(&new, merged);
+            } else { self.now.insert(new.clone(), data); }
             self.moves.push(Pair { source: old.display().to_string(), destination: new.display().to_string() });
         }
         Ok(())
@@ -191,7 +199,7 @@ fn load_resources(tree: &mut Tree, pair: &MovePair) -> Result<()> {
     if path.is_dir() {
         let (entries,subdirectories) = directory_entries(path)?;
         if !pair.done && !tree.directories.iter().any(|d| d.source == *path) {
-            tree.directories.push(Directory { source:path.clone(), destination:pair.new.clone(), entries, subdirectories });
+            tree.directories.push(Directory { source:path.clone(), destination:pair.new.clone(), entries, subdirectories, merge:false });
         }
         for entry in walkdir::WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
             ensure!(!entry.file_type().is_symlink(), "symlink in moved directory: {}", entry.path().display());
@@ -380,14 +388,26 @@ fn module_transfer(tree: &mut Tree, old: &Path, new: &Path, request: &Request) -
         .context("source has no module declaration in the crate tree")?;
     ensure!(decl.module.content.is_none(), "inline module must be selected by Rust path");
     let new_segs = seg_of(new, &dst).context("destination is not a Rust module file")?;
-    ensure!(!new_segs.is_empty(), "cannot replace a crate root");
-    let new_child_dir = if new.file_name().is_some_and(|n| n == "mod.rs") { new.parent().unwrap().to_path_buf() } else { new.with_extension("") };
+    let to_root = new_segs.is_empty();
+    if to_root { root::validate(tree, &decl, &src, &dst, old, new)?; }
+    let new_child_dir = if to_root { dst.clone() } else if new.file_name().is_some_and(|n| n == "mod.rs") { new.parent().unwrap().to_path_buf() } else { new.with_extension("") };
     let mut pairs = vec![MovePair { old:old.to_path_buf(), new:new.to_path_buf(), done:false }];
     if old.file_name().is_some_and(|n| n == "mod.rs") {
         // A mod.rs owns its containing directory, including non-Rust assets.
         // Expand it into disjoint file pairs so the root can become foo.rs.
         let (entries,subdirectories) = directory_entries(&decl.child_dir)?;
-        tree.directories.push(Directory { source:decl.child_dir.clone(), destination:new_child_dir.clone(), entries, subdirectories });
+        if to_root {
+            for relative in &subdirectories {
+                let path = new_child_dir.join(relative);
+                for ancestor in path.ancestors() {
+                    if let Ok(meta) = fs::symlink_metadata(ancestor) {
+                        ensure!(meta.is_dir() && !meta.file_type().is_symlink(),
+                            "destination directory conflict: {}", ancestor.display());
+                    }
+                }
+            }
+        }
+        tree.directories.push(Directory { source:decl.child_dir.clone(), destination:new_child_dir.clone(), entries, subdirectories, merge:to_root });
         for entry in walkdir::WalkDir::new(&decl.child_dir).into_iter().filter_map(|e| e.ok()) {
             ensure!(!entry.file_type().is_symlink(), "symlink in module subtree");
             if entry.file_type().is_file() && entry.path() != old {
@@ -433,6 +453,9 @@ fn module_transfer(tree: &mut Tree, old: &Path, new: &Path, request: &Request) -
             inline_path:Vec::new(), in_visibility:false, aliases:core::use_aliases(&ast, &ctx, &spec.extern_name) };
         collector.visit_file(&ast);
         let mut edits = collector.edits;
+        if to_root && subtree_depth.is_some() {
+            edits.extend(root::visibility_edits(content, &ast, &ctx, &spec)?);
+        }
         let mut notes = Vec::new();
         for hit in core::scan_strings(content, &ctx, &spec) {
             if request.strings { edits.push(Edit { start:hit.start, end:hit.end, old_text:hit.original, replacement:hit.suggestion }); }
@@ -448,7 +471,7 @@ fn module_transfer(tree: &mut Tree, old: &Path, new: &Path, request: &Request) -
     let mut declaration = text[start..end].to_string();
     let parsed: syn::ItemMod = syn::parse_str(&declaration)?;
     let (ns, ne) = span(&declaration, &parsed.ident);
-    declaration.replace_range(ns..ne, new_segs.last().unwrap());
+    if let Some(name) = new_segs.last() { declaration.replace_range(ns..ne, name); }
     // The moved module is now at the standard destination; the old #[path]
     // belongs to its former location and must not be carried verbatim.
     let parsed: syn::ItemMod = syn::parse_str(&declaration)?;
@@ -458,7 +481,10 @@ fn module_transfer(tree: &mut Tree, old: &Path, new: &Path, request: &Request) -
     let mut after = text.to_string();
     after.replace_range(start..end, "");
     tree.put(&decl.file, after);
-    insert_module(tree, &dst, &new_segs[..new_segs.len()-1], &declaration)?;
+    if to_root {
+        tree.root_merges.insert(old.to_path_buf(), new.to_path_buf());
+        tree.notes.push(serde_json::json!({"kind":"crate_root_merge", "source":old, "destination":new}));
+    } else { insert_module(tree, &dst, &new_segs[..new_segs.len()-1], &declaration)?; }
     if spec.cross_crate() { cross_crate(tree, &spec, &pairs)?; }
     Ok(pairs)
 }
@@ -470,12 +496,16 @@ fn cross_crate(tree: &mut Tree, spec: &MoveSpec, pairs: &[MovePair]) -> Result<(
         let Ok(text) = std::str::from_utf8(bytes) else { continue; };
         if pairs.iter().any(|p| path.starts_with(&p.old)) {
             if text.contains(&format!("{}::", spec.extern_name)) { back.push(path.clone()); }
-        } else if !path.starts_with(&spec.new_crate_src) && text.contains(&format!("{}::", spec.new_extern_name)) {
+        } else if !path.starts_with(&spec.new_crate_src) && (text.contains(&format!("{}::", spec.new_extern_name))
+            || text.contains(&format!("use {} as ", spec.new_extern_name))) {
             if let Ok(src) = crate_src(path) { required.insert(src.parent().unwrap().join("Cargo.toml")); }
         }
     }
     let destination_manifest = spec.new_crate_src.parent().unwrap().join("Cargo.toml");
     let mut edges = Vec::new();
+    let cycle = if spec.new_segs.is_empty() {
+        root::cycle_path(&destination_manifest, &required, &spec.crate_src.parent().unwrap().join("Cargo.toml"), !back.is_empty())?
+    } else { Vec::new() };
     for manifest in required {
         let value: toml::Value = toml::from_str(&fs::read_to_string(&manifest)?)?;
         let declared = ["dependencies","dev-dependencies"].iter().any(|table| value.get(table).and_then(|v| v.as_table()).is_some_and(|t| t.contains_key(&spec.new_extern_name) || t.contains_key(&spec.new_extern_name.replace('_',"-"))));
@@ -484,7 +514,7 @@ fn cross_crate(tree: &mut Tree, spec: &MoveSpec, pairs: &[MovePair]) -> Result<(
     tree.notes.push(serde_json::json!({"kind":"CROSS-CRATE", "source":spec.extern_name,
         "destination":spec.new_extern_name, "destination_manifest":destination_manifest,
         "missing_dependency_manifests":edges, "back_references":back,
-        "cycle_risk":!back.is_empty(), "cargo_edits":"caller_owned"}));
+        "cycle_risk":!back.is_empty() || !cycle.is_empty(), "dependency_cycle_path":cycle, "cargo_edits":"caller_owned"}));
     Ok(())
 }
 
@@ -505,7 +535,8 @@ pub(crate) fn compute(root: &Path, request: &Request) -> Result<MoveEdit> {
             let old = if Path::new(&pair.source).is_absolute() { absolute(&pair.source, root)? }
                 else { extract_inline(&mut tree, &pair.source, &new)? };
             ensure!(old != new && !new.starts_with(old.with_extension("")), "transfer into itself or its subtree");
-            ensure!(!tree.now.contains_key(&new) && !new.exists(), "destination already exists: {}", new.display());
+            let root_merge = new.file_name().is_some_and(|n| n == "lib.rs") && crate_src(&new)?.join("lib.rs") == new;
+            ensure!(root_merge || (!tree.now.contains_key(&new) && !new.exists()), "destination already exists: {}", new.display());
             let pairs = module_transfer(&mut tree, &old, &new, request)?;
             // Paths are rebased once for the whole batch below, on the original
             // filesystem. Keep logical origins until every module is rewritten.

@@ -2416,6 +2416,30 @@ the previous module mover; Cargo and tests remain the correctness oracle.
 A `CROSS-CRATE` note reports back references, possible dependency cycles and
 missing dependency manifests. The caller owns Cargo dependency edits.
 
+A single `mod_mv` pair `old/src/path/tree/mod.rs -> new/src/lib.rs`
+extracts the entire directory into another library's root. The existing
+`lib.rs` is retained, rewritten in its original scope, then merged with the
+rewritten incoming module; children become root modules. Mutually dependent
+children require no leaf ordering. Includes, assets, empty directories and
+incoming links travel with the same checked plan. `use old::path::tree` keeps
+its binding as `use new as tree`; grouped imports and re-exports follow it.
+Restrictions inside the tree are rebased; restrictions escaping the tree are
+refused. A `crate_root_merge` note identifies the merge; Cargo edges and possible
+cycles remain advisory `CROSS-CRATE` notes, with manifests owned by the caller.
+For root extraction, `dependency_cycle_path` also follows existing local Cargo
+edges, including inherited workspace paths and target tables, to show a cycle
+closed by a required edge. Optional/dev/target edges are conservative risks.
+
+Root extraction currently requires a public source declaration without
+attributes other than `#[path]`, a conventional `mod.rs` source, and an existing
+`src/lib.rs` in a different crate. Source inner documentation joins the new
+crate docs; other source inner attributes need explicit placement and are
+refused. Names bound by both roots (including imports), occupied child paths,
+opaque item macros and glob imports at either root are refused before writing.
+Name checks conservatively combine Rust namespaces; compiler checks are still
+required. Declared descendants outside the source directory are refused.
+Ordinary module transfers keep their existing declaration/attribute contract.
+
 `file_mv` handles batches of files/directories, co-moved links, `include_*`,
 `#[path]`, `CARGO_MANIFEST_DIR` expressions, static Python pathlib parents and
 inbound Markdown links. Already moved pairs (old absent, new present) repair

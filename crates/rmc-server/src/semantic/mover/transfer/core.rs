@@ -365,7 +365,7 @@ pub(crate) fn rewrite_target(abs: &[String], spec: &MoveSpec, ctx: &FileCtx, lea
     out.extend_from_slice(suffix);
     let anchor = dest_anchor(ctx, spec);
     let colon = if leading_colon { "::" } else { "" };
-    Some(format!("{colon}{anchor}::{}", out.join("::")))
+    Some(format!("{colon}{}", anchored(anchor, &out)))
 }
 
 // ------------------------------------------------------------- syn visitor
@@ -588,7 +588,8 @@ impl<'a> Collector<'a> {
             return;
         }
 
-        if let Some(abs) = resolve(&idents, &here, &self.spec.extern_name) {
+        if let Some(abs) = resolve(&idents, &here, &self.spec.extern_name)
+            .or_else(|| if leading_colon { None } else { self.root_relative(&idents, &here) }) {
             if let Some(replacement) = rewrite_target(&abs, self.spec, &here, leading_colon) {
                 let old_text = self.li.text[start..end].to_string();
                 if replacement != old_text {
@@ -645,8 +646,12 @@ impl<'a> Collector<'a> {
     /// then rewrite each affected group in one pass. Per-item — not streaming — so
     /// the whole group structure (siblings, separators) is in hand when we split.
     fn handle_item_use(&mut self, item: &syn::ItemUse) {
+        if self.spec.new_segs.is_empty() {
+            self.root_use(item);
+            return;
+        }
         let anchor = dest_anchor(self.ctx, self.spec);
-        let new_abs = format!("{anchor}::{}", self.spec.new_segs.join("::"));
+        let new_abs = anchored(anchor, &self.spec.new_segs);
         // Carry the item's visibility onto every standalone import we emit, so a
         // `pub use a::{m, n}` splits into `pub use b::m;` (RA drops the `pub` here;
         // we keep it). `Inherited` has no tokens, hence the explicit empty case.
@@ -926,6 +931,50 @@ impl<'a> Collector<'a> {
             standalones.sort_by_key(|(p, _)| *p);
             let block: String = standalones.iter().map(|(_, s)| format!("{s}\n{indent}")).collect();
             self.edits.push(Edit { start: use_start, end: use_start, replacement: block, old_text: String::new() });
+        }
+    }
+
+    /// The former parent can name its child without `self::`, including in a
+    /// re-export. Keep this extension confined to crate-root extraction.
+    fn root_relative(&self, idents: &[String], ctx: &FileCtx) -> Option<Vec<String>> {
+        if !self.spec.new_segs.is_empty() || !ctx.internal || ctx.subtree_depth.is_some() { return None; }
+        let mut abs = ctx.modpath.clone();
+        abs.extend_from_slice(idents);
+        self.spec.hits(&abs).then_some(abs)
+    }
+
+    /// Flatten affected root imports and retain their original local binding:
+    /// `use old::tree::{self, leaf}` -> `use dest as tree; use dest::leaf`.
+    fn root_use(&mut self, item: &syn::ItemUse) {
+        let mut leaves = Vec::new();
+        collect_use_leaves(&item.tree, Vec::new(), &mut leaves);
+        let here = self.here();
+        let mut changed = false;
+        let start = self.li.byte(item.span().start());
+        let end = self.li.byte(item.span().end());
+        let prefix = &self.li.text[start..self.li.byte(item.use_token.span.start())];
+        let colon = if item.leading_colon.is_some() { "::" } else { "" };
+        let imports: Vec<_> = leaves.iter().map(|leaf| {
+            let abs = resolve(&leaf.idents, &here, &self.spec.extern_name)
+                .or_else(|| if item.leading_colon.is_some() { None } else { self.root_relative(&leaf.idents, &here) });
+            let rewritten = if here.subtree_depth.is_some() {
+                subtree_path(&leaf.idents, &here, self.spec)
+            } else {
+                abs.as_ref().and_then(|a| rewrite_target(a, self.spec, &here, item.leading_colon.is_some()))
+            };
+            let old = format!("{colon}{}", leaf.idents.join("::"));
+            let new = rewritten.unwrap_or_else(|| old.clone());
+            changed |= new != old;
+            let tail = if abs.as_ref() == Some(&self.spec.old_segs) && leaf.tail.is_empty() {
+                // The root's new name is not the module's previous binding.
+                format!(" as {}", leaf.idents.last().unwrap())
+            } else { leaf.tail.clone() };
+            format!("{prefix}use {new}{tail};")
+        }).collect();
+        if changed {
+            let indent = indent_at(self.li.text, start);
+            self.edits.push(Edit { start, end, old_text:self.li.text[start..end].to_string(),
+                replacement:imports.join(&format!("\n{indent}")) });
         }
     }
 

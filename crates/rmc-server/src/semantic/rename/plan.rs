@@ -61,7 +61,7 @@ pub(super) fn source_edit(analysis: &Analysis, vfs: &Vfs, change: &SourceChange)
                 ensure!(!to.exists(),"rename plan: destination directory already exists: {}",to.display());
                 let (entries,subdirectories)=super::super::mover::transfer::directory_entries(&from)?;
                 for entry in &entries { if from.join(entry).is_file() { pairs.push((from.join(entry),to.join(entry))); } }
-                edit.directories.push(Directory { source:from, destination:to, entries, subdirectories });
+                edit.directories.push(Directory { source:from, destination:to, entries, subdirectories, merge:false });
             }
         }
     }

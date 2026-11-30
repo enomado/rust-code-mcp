@@ -180,3 +180,84 @@ fn explicit_transfers_track_ignored_destinations_and_untracked_sources() {
     apply(root,&request(root,true,&[("base/src/source.rs","base/src/target/source.rs")]));
     git(&["ls-files","--error-unmatch","base/src/target/source/untracked.bin","base/src/target/source.rs"]);
 }
+
+fn root_fixture(root: &Path) {
+    fixture(root);
+    write(root,"base/src/lib.rs","pub mod state;\npub use crate::state::trajectory::answer;\n");
+    write(root,"base/src/state/mod.rs","pub mod trajectory;\npub use trajectory::answer as reexported;\npub fn caller() -> u32 { trajectory::answer() }\n");
+    write(root,"base/src/state/trajectory/mod.rs","//! Trajectory docs.\npub mod a;\npub mod b;\npub use self::a::value as answer;\npub const TEXT: &str = include_str!(\"data.txt\");\n");
+    write(root,"base/src/state/trajectory/a.rs","pub fn value() -> u32 { super::b::VALUE }\npub(in crate::state::trajectory) fn local() {}\n");
+    write(root,"base/src/state/trajectory/b.rs","pub const VALUE: u32 = 42;\npub fn back() -> u32 { crate::state::trajectory::a::value() }\n");
+    write(root,"base/src/state/trajectory/data.txt","data\n");
+    write(root,"other/src/lib.rs","#![allow(dead_code)]\npub fn existing() {}\n");
+    write(root,"consumer.rs","pub use base::state::{trajectory::{self, a}, trajectory as tr};\nfn f() { trajectory::answer(); tr::answer(); base::state::trajectory::answer(); }\n");
+}
+
+#[test]
+fn crate_root_merge_plans_the_entire_tree_and_keeps_existing_root_contents() {
+    let dir=tempfile::tempdir().unwrap(); let root=dir.path(); root_fixture(root);
+    fs::create_dir_all(root.join("base/src/state/trajectory/empty/nested")).unwrap();
+    fs::create_dir_all(root.join("other/src/empty")).unwrap();
+    let request=request(root,true,&[("base/src/state/trajectory/mod.rs","other/src/lib.rs")]);
+    let plan=compute(root,&request).unwrap();
+    assert!(root.join("base/src/state/trajectory/mod.rs").exists());
+    assert!(!root.join("other/src/a.rs").exists());
+    let cargo=plan.notes.iter().find(|n| n["kind"] == "CROSS-CRATE").unwrap();
+    assert_eq!(cargo["cycle_risk"],true);
+    assert_eq!(cargo["dependency_cycle_path"].as_array().unwrap().len(),3);
+    assert!(cargo["missing_dependency_manifests"].as_array().unwrap().iter().any(|v| v.as_str().unwrap().ends_with("base/Cargo.toml")));
+    super::super::write_all(&plan).unwrap();
+    assert!(!root.join("base/src/state/trajectory").exists());
+    let dst=fs::read_to_string(root.join("other/src/lib.rs")).unwrap();
+    assert!(dst.starts_with("//! Trajectory docs."),"{dst}");
+    assert!(dst.contains("#![allow(dead_code)]") && dst.contains("pub fn existing()"),"{dst}");
+    assert!(dst.contains("pub mod a;") && !dst.contains("mod trajectory;"),"{dst}");
+    assert!(fs::read_to_string(root.join("other/src/a.rs")).unwrap().contains("pub(in crate)"));
+    assert!(fs::read_to_string(root.join("other/src/b.rs")).unwrap().contains("crate::a::value()"));
+    let parent=fs::read_to_string(root.join("base/src/state/mod.rs")).unwrap();
+    assert!(parent.contains("pub use other::answer as reexported;") && parent.contains("other::answer()"),"{parent}");
+    let consumer=fs::read_to_string(root.join("consumer.rs")).unwrap();
+    assert!(consumer.contains("pub use other as trajectory;") && consumer.contains("pub use other as tr;"),"{consumer}");
+    assert!(consumer.contains("other::answer()"),"{consumer}");
+    assert_eq!(fs::read_to_string(root.join("other/src/data.txt")).unwrap(),"data\n");
+    assert!(root.join("other/src/empty/nested").is_dir());
+}
+
+#[test]
+fn crate_root_conflicts_and_escaping_visibility_refuse_before_writing() {
+    let dir=tempfile::tempdir().unwrap(); let root=dir.path(); root_fixture(root);
+    let request=request(root,true,&[("base/src/state/trajectory/mod.rs","other/src/lib.rs")]);
+    for (path, text, message) in [
+        ("other/src/lib.rs","pub mod a {}\n", "name conflict"),
+        ("other/src/lib.rs","pub use base::state::trajectory::a;\n", "name conflict"),
+        ("other/src/lib.rs","pub struct r#a;\n", "name conflict"),
+        ("other/src/lib.rs","pub use base::state::trajectory::*;\n", "glob import"),
+        ("base/src/state/trajectory/b.rs","pub(in crate::state) fn f() {}\n", "visibility conflict"),
+        ("base/src/state/trajectory/mod.rs","pub(super) fn f() {}\n", "visibility conflict"),
+        ("base/src/state/trajectory/mod.rs","#![no_std]\npub mod a;\n", "inner attribute conflict"),
+        ("base/src/state/mod.rs","pub(crate) mod trajectory;\n", "visibility conflict"),
+        ("base/src/state/mod.rs","#[cfg(test)] pub mod trajectory;\n", "attribute conflict"),
+    ] {
+        root_fixture(root); write(root,path,text);
+        let before=fs::read(root.join("other/src/lib.rs")).unwrap();
+        let error=compute(root,&request).unwrap_err().to_string();
+        assert!(error.contains(message),"{error}");
+        assert_eq!(fs::read(root.join("other/src/lib.rs")).unwrap(),before);
+        assert!(root.join("base/src/state/trajectory/mod.rs").exists());
+        assert!(!root.join("other/src/a.rs").exists());
+    }
+    root_fixture(root); write(root,"other/src/a.rs","// occupied\n");
+    assert!(compute(root,&request).unwrap_err().to_string().contains("destination already exists"));
+}
+
+#[test]
+fn crate_root_merge_rechecks_both_roots_before_apply() {
+    let dir=tempfile::tempdir().unwrap(); let root=dir.path(); root_fixture(root);
+    let request=request(root,true,&[("base/src/state/trajectory/mod.rs","other/src/lib.rs")]);
+    let plan=compute(root,&request).unwrap();
+    write(root,"other/src/lib.rs","pub fn concurrent_edit() {}\n");
+    let failure=super::super::write_all(&plan).unwrap_err();
+    assert_eq!(failure.disk_state,"unchanged");
+    assert!(root.join("base/src/state/trajectory/mod.rs").exists());
+    assert!(!root.join("other/src/a.rs").exists());
+}
