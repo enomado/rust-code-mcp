@@ -114,7 +114,9 @@ def main():
                     'name': 'move_item', 'arguments': {'directory': str(lost),
                         'item': 'fixture::source::foo', 'destination': 'fixture::destination', 'apply': True}}})
                 deadline = time.monotonic() + 30
-                while 'fn foo' not in (lost / 'src/destination.rs').read_text():
+                while ('fn foo' not in (lost / 'src/destination.rs').read_text()
+                       or 'fn foo' in (lost / 'src/source.rs').read_text()
+                       or 'destination::foo' not in (lost / 'src/lib.rs').read_text()):
                     if time.monotonic() >= deadline:
                         raise TimeoutError('apply did not publish before losing its response')
                     time.sleep(0.01)

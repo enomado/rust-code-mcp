@@ -3235,7 +3235,7 @@ impl SemanticService {
         result: Result<Vec<PathBuf>, mover::ApplyFailure>,
     ) -> Result<MoverOutcome> {
         let result = result.and_then(|written| {
-            self.take_in_written(project_path, &written)
+            mover::synchronize(|| self.take_in_written(project_path, &written))
                 .map(|taken_in| (written.clone(), taken_in))
                 .map_err(|error| {
                     let mut failure = mover::ApplyFailure::new(format!(

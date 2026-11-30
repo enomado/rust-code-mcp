@@ -184,7 +184,7 @@ fn edit_of(analysis: &Analysis, vfs: &Vfs, change: SourceChange) -> Result<MoveE
 }
 
 mod write;
-pub(crate) use write::{ApplyFailure, apply_lock, write_all};
+pub(crate) use write::{ApplyFailure, apply_lock, synchronize, write_all};
 
 #[cfg(test)]
 mod tests {

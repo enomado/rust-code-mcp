@@ -81,6 +81,16 @@ pub(crate) fn write_all(edit: &MoveEdit) -> Result<Vec<PathBuf>, ApplyFailure> {
     write_with(edit, |from, to| std::fs::rename(from, to))
 }
 
+/// A synchronization panic is also a post-write failure. Catch it here so
+/// the generic semantic panic boundary cannot recommend replaying an apply.
+/// The caller invalidates the interrupted context on both Err paths.
+pub(crate) fn synchronize(work: impl FnOnce() -> Result<usize>) -> Result<usize> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|panic| {
+        Err(anyhow::anyhow!("analysis synchronization panicked: {}",
+            crate::panic_boundary::panic_message(panic.as_ref())))
+    })
+}
+
 struct Staged<'a> {
     file: &'a FileRewrite,
     after: NamedTempFile,
@@ -199,6 +209,13 @@ mod tests {
         assert!(fs::read_dir(root).unwrap().all(|entry| {
             !entry.unwrap().file_name().to_string_lossy().starts_with(".rmc-mover-")
         }), "temporary originals or stagings leaked");
+    }
+
+    #[test]
+    fn a_sync_panic_is_an_error_before_the_generic_retry_advice() {
+        let error = synchronize(|| panic!("injected synchronization panic")).unwrap_err();
+        assert!(error.to_string().contains("analysis synchronization panicked"));
+        assert!(!error.to_string().contains("retrying is safe"));
     }
 
     #[test]
