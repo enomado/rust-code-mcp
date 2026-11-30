@@ -35,6 +35,7 @@
 //!   moving under a request would repeat it.
 
 use super::BoxError;
+use rmc_server::tools::refactor_log;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -142,6 +143,7 @@ struct Pending {
     state_changing: Option<String>,
     /// How many daemons this request has been sent to.
     sent: u32,
+    refactor: Option<refactor_log::Call>,
 }
 
 #[derive(Debug)]
@@ -163,6 +165,8 @@ struct Replay {
 /// replay decisions are tested without sockets.
 #[derive(Debug, Default)]
 struct Conversation {
+    /// A relay may reconnect several times; its session identity stays put.
+    connection: u64,
     handshake: Option<Handshake>,
     initialized: Option<Vec<u8>>,
     pending: Vec<Pending>,
@@ -176,6 +180,9 @@ struct Conversation {
 impl Conversation {
     fn from_host(&mut self, line: &[u8]) {
         self.consumed = true;
+        if self.connection == 0 {
+            self.connection = refactor_log::next_id();
+        }
         match classify(line) {
             Frame::Request { id, method, tool } => {
                 if method == "initialize" {
@@ -185,6 +192,11 @@ impl Conversation {
                         answered: false,
                     });
                 }
+                let arguments = serde_json::from_slice::<Value>(line).ok();
+                let refactor = tool.as_deref().and_then(|tool| refactor_log::Call::start(
+                    "relay", self.connection, id.clone(), tool,
+                    arguments.as_ref().and_then(|value| value.pointer("/params/arguments")).and_then(Value::as_object),
+                ));
                 let state_changing =
                     tool.filter(|tool| STATE_CHANGING_TOOLS.contains(&tool.as_str()));
                 self.pending.push(Pending {
@@ -192,6 +204,7 @@ impl Conversation {
                     line: line.to_vec(),
                     state_changing,
                     sent: 1,
+                    refactor,
                 });
             }
             Frame::Notification { method, params } => match method.as_str() {
@@ -200,6 +213,11 @@ impl Conversation {
                 // stay "in flight" forever and the session would never move.
                 "notifications/cancelled" => {
                     if let Some(id) = params.as_ref().and_then(|p| p.get("requestId")) {
+                        for pending in self.pending.iter_mut().filter(|pending| &pending.id == id) {
+                            if let Some(call) = &mut pending.refactor {
+                                call.cancelled(params.as_ref().and_then(|p| p.get("reason")).and_then(Value::as_str), pending.sent);
+                            }
+                        }
                         self.pending.retain(|pending| &pending.id != id);
                     }
                 }
@@ -217,17 +235,23 @@ impl Conversation {
         if let Some(handshake) = &mut self.handshake {
             if handshake.id == id {
                 handshake.answered = true;
+                if line_is_error(line) {
+                    tracing::warn!(target: "rmc_server::refactor", layer = "relay",
+                        connection = self.connection, request_id = %id, phase = "handshake_error",
+                        "initialize refused; no tool execution inferred");
+                }
             }
         }
         if self.swallow.as_ref() == Some(&id) {
             self.swallow = None;
-            if line_is_error(line) {
-                tracing::warn!(
-                    "the new daemon refused the replayed handshake: {}",
-                    String::from_utf8_lossy(line).trim_end()
-                );
-            }
             return false;
+        }
+        for pending in self.pending.iter_mut().filter(|pending| pending.id == id) {
+            if let Some(call) = &mut pending.refactor {
+                if let Ok(response) = serde_json::from_slice::<Value>(line) {
+                    call.response_received(&response, pending.sent);
+                }
+            }
         }
         self.pending.retain(|pending| pending.id != id);
         true
@@ -274,11 +298,17 @@ impl Conversation {
             };
             match refusal {
                 Some(message) => {
+                    if let Some(call) = &mut pending.refactor {
+                        call.abandon(pending.sent);
+                    }
                     replay.to_host.push(error_line(&pending.id, &message));
                     false
                 }
                 None => {
                     pending.sent += 1;
+                    if let Some(call) = &mut pending.refactor {
+                        call.replayed(pending.sent);
+                    }
                     replay.to_daemon.push(pending.line.clone());
                     true
                 }
@@ -291,7 +321,12 @@ impl Conversation {
     fn abandon(&mut self, reason: &str) -> Vec<Vec<u8>> {
         self.pending
             .drain(..)
-            .map(|pending| error_line(&pending.id, reason))
+            .map(|mut pending| {
+                if let Some(call) = &mut pending.refactor {
+                    call.abandon(pending.sent);
+                }
+                error_line(&pending.id, reason)
+            })
             .collect()
     }
 }
@@ -348,9 +383,22 @@ impl Link {
 
 async fn to_host<O: AsyncWrite + Unpin>(host: &mut O, lines: &[Vec<u8>]) -> std::io::Result<()> {
     for line in lines {
-        host.write_all(line).await?;
+        if let Err(error) = host.write_all(line).await {
+            let response = serde_json::from_slice::<Value>(line).ok();
+            tracing::warn!(target: "rmc_server::refactor", layer = "relay",
+                request_id = ?response.as_ref().and_then(|value| value.get("id")),
+                phase = "host_transport_error", reason = %error,
+                "response could not be delivered to host");
+            return Err(error);
+        }
     }
-    host.flush().await
+    if let Err(error) = host.flush().await {
+        tracing::warn!(target: "rmc_server::refactor", layer = "relay",
+            phase = "host_transport_error", reason = %error,
+            "flushing responses to host failed");
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Pump one session between the host (`input`/`output`) and a daemon, moving
@@ -424,6 +472,11 @@ where
                 }
                 // The host's side is broken; no daemon can fix that.
                 Err(e) => {
+                    for pending in &conversation.pending {
+                        if let Some(call) = &pending.refactor {
+                            call.transport_lost("reading host input failed", pending.sent);
+                        }
+                    }
                     if conversation.consumed {
                         return Err(format!("reading the session's stdin failed: {e}").into());
                     }
@@ -491,6 +544,11 @@ where
                 quick_losses = 0;
             }
             Turn::Lost(reason) => {
+                for pending in &conversation.pending {
+                    if let Some(call) = &pending.refactor {
+                        call.transport_lost(&reason, pending.sent);
+                    }
+                }
                 if !input_open && conversation.pending.is_empty() {
                     // The ordinary end: every answer arrived, then the close.
                     return Ok(true);
@@ -695,6 +753,72 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![json!(3)]
         );
+    }
+
+    #[derive(Clone)]
+    struct LogBytes(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBytes {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    /// The wire can carry patches, but diagnostics must contain only the
+    /// lifecycle and summary. Identical ids on two connections stay distinct.
+    #[test]
+    fn refactor_logs_separate_refusals_cancellation_and_lost_apply_without_patches() {
+        let bytes = LogBytes(Default::default());
+        let writer = bytes.clone();
+        let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
+            .with_writer(move || writer.clone()).finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let request = |id, apply| request(id, "tools/call", json!({
+                "name": "move_item", "arguments": {"apply": apply, "item": "not logged", "show_edits": true}
+            }));
+            let mut first = Conversation::default();
+            let mut second = Conversation::default();
+            first.from_host(&request(2, false));
+            second.from_host(&request(2, true));
+            assert_ne!(first.connection, second.connection);
+            assert_ne!(first.pending[0].refactor.as_ref().unwrap().memory_tag(),
+                second.pending[0].refactor.as_ref().unwrap().memory_tag());
+            first.from_daemon(&line(json!({"id": 2, "result": {"content": [{"type": "text", "text":
+                json!({"written": [], "changed": [{"changes": [{"inserted": "secret patch"}]}]}).to_string()
+            }]}})));
+            let lost = second.pending[0].refactor.as_ref().unwrap();
+            lost.transport_lost("daemon EOF", 1);
+            assert_eq!(ids_of(&second.replay().to_host), vec![json!(2)]);
+            assert!(second.pending.is_empty(), "lost apply was not replayed");
+
+            first.from_host(&request(3, true));
+            first.from_host(&line(json!({"method": "notifications/cancelled", "params": {
+                "requestId": 3, "reason": "client timeout with secret detail"
+            }})));
+            assert!(first.pending.is_empty());
+            first.from_host(&request(4, true));
+            first.from_daemon(&line(json!({"id": 4, "error": {"code": -32602,
+                "message": "rust-analyzer refused to move `x`: Cannot move a module as an item"}})));
+            first.from_host(&request(5, false));
+            first.from_daemon(&line(json!({"id": 5, "error": {"code": -32602,
+                "message": "failed to deserialize parameters: secret input"}})));
+            // Read-only rename can be replayed once. Its diagnostic call key
+            // stays the same and the response names attempt 2.
+            first.from_host(&call(6, "rename_symbol"));
+            let key = first.pending[0].refactor.as_ref().unwrap().memory_tag();
+            first.replay();
+            assert_eq!(first.pending[0].refactor.as_ref().unwrap().memory_tag(), key);
+            first.from_daemon(&answer(6));
+        });
+        let log = String::from_utf8(bytes.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains("secret") && !log.contains("not logged"), "{log}");
+        for expected in ["outcome=\"analyzer_refused\"", "outcome=\"invalid_params\"", "outcome=\"timeout\"",
+            "outcome=\"transport_lost\"", "outcome=\"response_lost\"", "disk_state=\"unknown\"", "attempt=2"] {
+            assert!(log.contains(expected), "missing {expected}: {log}");
+        }
+        assert_eq!(log.matches("phase=\"start\"").count(), 6, "{log}");
     }
 
     /// Every name in the list is a real tool: a rename would otherwise make a

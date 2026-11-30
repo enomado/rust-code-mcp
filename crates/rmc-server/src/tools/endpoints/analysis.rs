@@ -450,12 +450,14 @@ pub(crate) async fn mover_with_semantic(
 /// mover's own failure.
 fn mover_mcp_error(error: anyhow::Error) -> McpError {
     let message = format!("{error:#}");
+    let data = error.downcast_ref::<crate::semantic::mover::ApplyFailure>()
+        .map(|failure| serde_json::json!({ "apply_state": failure }));
     if message.starts_with(crate::semantic::mover::REFUSED)
         || message.contains("file changed while preparing the edit")
     {
-        McpError::invalid_params(message, None)
+        McpError::invalid_params(message, data)
     } else {
-        McpError::internal_error(message, None)
+        McpError::internal_error(message, data)
     }
 }
 
@@ -705,6 +707,24 @@ mod tests {
     use std::fs;
     use std::sync::Arc;
 
+    #[test]
+    fn refactor_apply_error_keeps_typed_disk_state_for_logging() {
+        let mut failure = crate::semantic::mover::ApplyFailure::new("analysis synchronization failed");
+        failure.disk_state = "applied";
+        failure.analysis_state = "invalidated";
+        failure.written.push(Path::new("/fixture/src/a.rs").to_path_buf());
+        let error = mover_mcp_error(failure.into());
+        assert_eq!(error.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        let state = &error.data.unwrap()["apply_state"];
+        assert_eq!(state["disk_state"], "applied");
+        assert_eq!(state["written"].as_array().unwrap().len(), 1);
+        assert_eq!(state["analysis_state"], "invalidated");
+
+        let failure = crate::semantic::mover::ApplyFailure::new("file changed while preparing the edit");
+        let error = mover_mcp_error(failure.into());
+        assert_eq!(error.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert_eq!(error.data.unwrap()["apply_state"]["disk_state"], "unchanged");
+    }
     #[tokio::test]
     async fn test_find_definition_invalid_project() {
         // /tmp is not a valid Cargo project, should return an error

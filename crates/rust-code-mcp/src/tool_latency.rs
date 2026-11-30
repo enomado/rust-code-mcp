@@ -1316,6 +1316,28 @@ mod tests {
         );
     }
 
+    /// Lifecycle events enrich the log without becoming memory measurements.
+    /// The call tag pairs concurrent identical requests even in reverse order.
+    #[test]
+    fn refactor_call_tags_pair_memory_lines_and_events_are_not_extra_samples() {
+        let one = "tool move_item /w/project [refactor_call=11 connection=1 request_id=2 mode=apply]";
+        let two = "tool move_item /w/project [refactor_call=12 connection=1 request_id=3 mode=apply]";
+        let mut log = start("17:00:00.000", 7, one);
+        log += &start("17:00:01.000", 7, two);
+        log += &text("17:00:02.000", 7, "rmc_server::refactor",
+            "refactor request layer=server call=12 phase=finish outcome=analyzer_refused disk_state=not_written");
+        log += &mem("17:00:02.000", 7, two, 1.0);
+        let parsed = parse_log(&log);
+        assert_eq!(parsed.spans.len(), 1);
+        assert_eq!(parsed.unfinished.len(), 1);
+        assert_eq!(parsed.spans[0].workspace.as_deref(), Some("/w/project"));
+        assert!(format!("{:?}", parsed.unfinished).contains("refactor_call=11"));
+        log += &mem("17:00:03.000", 7, one, 3.0);
+        let parsed = parse_log(&log);
+        assert_eq!(parsed.spans.len(), 2);
+        assert!(parsed.unfinished.is_empty());
+    }
+
     /// A `search` that builds its directory's missing index inside the call
     /// (measured 2026-10-31: 788 files, 600.4 s, a sync beside it 13.8 s) is
     /// long by its own work; a second `search` of that directory, which

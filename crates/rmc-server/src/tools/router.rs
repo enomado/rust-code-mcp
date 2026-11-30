@@ -43,6 +43,8 @@ use crate::tools::params::{
 #[derive(Clone)]
 pub struct SearchToolRouter {
     tool_router: ToolRouter<Self>,
+    /// Clones serving one connection retain its diagnostic identity.
+    connection: u64,
     /// Runtime-owned sync, cache, semantic, and lifecycle state.
     runtime: crate::mcp::RuntimeState,
 }
@@ -62,6 +64,7 @@ impl SearchToolRouter {
     pub fn new() -> Self {
         Self {
             tool_router: Self::tool_router(),
+            connection: super::refactor_log::next_id(),
             runtime: crate::mcp::RuntimeState::standalone(),
         }
     }
@@ -78,6 +81,7 @@ impl SearchToolRouter {
     pub fn with_runtime_state(runtime: crate::mcp::RuntimeState) -> Self {
         Self {
             tool_router: Self::tool_router(),
+            connection: super::refactor_log::next_id(),
             runtime,
         }
     }
@@ -970,19 +974,39 @@ impl ServerHandler for SearchToolRouter {
             .and_then(|dir| dir.as_str())
             .map(|dir| format!(" {dir}"))
             .unwrap_or_default();
+        let mut refactor = super::refactor_log::Call::start(
+            "server", self.connection, serde_json::to_value(&context.id).expect("request id serializes"),
+            &request.name, request.arguments.as_ref(),
+        );
         let mem = rmc_engine::mem_trace::MemSpan::start_logged(format!(
-            "tool {}{}{}",
+            "tool {}{}{}{}",
             request.name,
             directory,
-            call_arguments_summary(request.arguments.as_ref())
+            call_arguments_summary(request.arguments.as_ref()),
+            refactor.as_ref().map(|call| call.memory_tag()).unwrap_or_default(),
         ));
         let tool = request.name.clone();
+        let cancellation = context.ct.clone();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         // rmcp sends the response from inside the task it spawned for this
         // request, so a panic that leaves this future sends none: the client
         // would wait out its timeout. See `panic_boundary`.
-        let result =
-            crate::panic_boundary::answer_or_error(&tool, self.tool_router.call(tcc)).await;
+        let work = crate::panic_boundary::answer_or_error(&tool, self.tool_router.call(tcc));
+        tokio::pin!(work);
+        let result = if let Some(call) = &refactor {
+            tokio::select! {
+                result = &mut work => result,
+                _ = cancellation.cancelled() => {
+                    call.context_cancelled();
+                    work.await
+                }
+            }
+        } else {
+            work.await
+        };
+        if let Some(call) = &mut refactor {
+            call.finish_result(&result);
+        }
         mem.finish();
         result
     }
