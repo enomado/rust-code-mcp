@@ -14,7 +14,7 @@ See [.docs/ARCHITECTURE.md](.docs/ARCHITECTURE.md) for the per-module breakdown,
 
 - **Hybrid search** - BM25 keyword search + semantic vector similarity (RRF fusion)
 - **Pluggable embedding models** - local GPU (Qwen3 via Candle/CUDA), local CPU (BGE via ONNX), or API-backed (OpenRouter); new API models are added through a config file with no recompile
-- **Symbol navigation** - rust-analyzer–backed `find_definition` / `find_references` / `rename_symbol` (rename returns a preview; no files are modified)
+- **Symbol navigation** - rust-analyzer–backed `find_definition` / `find_references` / `rename_symbol` (rename previews by default, checked apply includes module files)
 - **Persisted hypergraph** - HIR-driven workspace snapshot (LMDB) with cross-crate imports, exports, re-exports, call edges, attributes, signatures, statics, and `unsafe` blocks
 - **Call-graph traversal** - `who_calls` / `calls_from` / `call_graph` / `callers_in_crate` / `recursive_callers_count`
 - **Structural audits** - dead public items, name collisions, module shadowing, forbidden cross-crate edges, Robert Martin instability/abstractness
@@ -32,7 +32,7 @@ See [.docs/ARCHITECTURE.md](.docs/ARCHITECTURE.md) for the per-module breakdown,
 | Category | Tools |
 |----------|-------|
 | Query | `search`, `get_similar_code`, `read_file_content` |
-| Symbol analysis | `find_definition`, `find_references`, `rename_symbol`, `get_dependencies`, `get_call_graph`, `analyze_complexity` |
+| Symbol analysis | `find_definition`, `find_references`, `rename_symbol`, `rename_batch`, `get_dependencies`, `get_call_graph`, `analyze_complexity` |
 | Index lifecycle | `index_codebase`, `health_check`, `clear_cache` |
 | Hypergraph build | `build_hypergraph` |
 | Imports / exports | `get_imports`, `get_exports`, `get_reexports`, `get_declared_reexports` |
@@ -155,7 +155,7 @@ All tools accept a `directory` parameter pointing to your project root. Examples
 - **Search code**: `search` with a query like "error handling in parser"
 - **Find definitions**: `find_definition` for a symbol name
 - **Find references**: `find_references` to see all usages of a symbol
-- **Preview a rename**: `rename_symbol` returns the full edit set without touching files
+- **Rename**: `rename_symbol` returns a JSON preview by default; `apply=true` writes a checked plan. `rename_batch` merges atomic family renames
 - **Call graph**: `get_call_graph` or `who_calls` / `calls_from` to trace function relationships
 - **Skeleton facade**: `crate_skeleton` writes a stripped mirrored source tree under `.skeleton/`
 - **Similar code**: `get_similar_code` for semantic similarity search

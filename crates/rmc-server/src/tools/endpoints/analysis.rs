@@ -195,18 +195,9 @@ pub(crate) async fn find_references_with_semantic(
     ))]))
 }
 
-/// The time budget of a file sweep of `find_definition` / `find_references`:
-/// `RMC_SWEEP_BUDGET_SECS`, 30 s by default (fractions allowed).
-pub(crate) const SWEEP_BUDGET_ENV: &str = "RMC_SWEEP_BUDGET_SECS";
-const DEFAULT_SWEEP_BUDGET_SECS: f64 = 30.0;
-
+/// The configured time budget is shared with rename planning.
 fn sweep_budget() -> std::time::Duration {
-    let secs = std::env::var(SWEEP_BUDGET_ENV)
-        .ok()
-        .and_then(|value| value.trim().parse::<f64>().ok())
-        .filter(|secs| secs.is_finite() && *secs >= 0.0)
-        .unwrap_or(DEFAULT_SWEEP_BUDGET_SECS);
-    std::time::Duration::from_secs_f64(secs)
+    crate::semantic::position::sweep_duration()
 }
 
 /// What a swept answer lists.
@@ -282,101 +273,27 @@ fn swept_text(
     }
 }
 
-/// Preview a rename using an explicit semantic service.
+/// Checked rename using the selected target's shared semantic service.
 pub(crate) async fn rename_symbol_with_semantic(
     semantic: &Arc<SemanticService>,
-    symbol_name: &str,
-    new_name: &str,
-    directory: &str,
-    file_path: Option<&str>,
-    line: Option<u32>,
-    column: Option<u32>,
+    symbol_name: &str, new_name: &str, directory: &str,
+    file_path: Option<&str>, line: Option<u32>, column: Option<u32>,
+    kind: Option<String>, apply: bool, show_edits: bool,
 ) -> Result<CallToolResult, McpError> {
-    let project_path = Path::new(directory);
-    validate_cargo_project_directory(project_path)?;
-
-    tracing::debug!("Previewing rename '{}' → '{}'", symbol_name, new_name);
-
-    // Argument validation stays on the caller's thread: it is the cheap half,
-    // and rejecting a malformed request must not cost an analysis thread.
-    let position = match (file_path, line, column) {
-        (Some(file_path), Some(line), Some(column)) => {
-            if line == 0 || column == 0 {
-                return Err(McpError::invalid_params(
-                    "line and column must be 1-based positive integers",
-                    None,
-                ));
-            }
-
-            let input_path = Path::new(file_path);
-            let resolved_file_path = if input_path.is_absolute() {
-                input_path.to_path_buf()
-            } else {
-                project_path.join(input_path)
-            };
-
-            Some((resolved_file_path, line, column))
-        }
-        (None, None, None) => None,
-        _ => {
-            return Err(McpError::invalid_params(
-                "file_path, line, and column must be provided together for position-based rename",
-                None,
-            ));
-        }
+    validate_cargo_project_directory(Path::new(directory))?;
+    if line.is_some() != column.is_some() || (line.is_some() && file_path.is_none()) {
+        return Err(McpError::invalid_params("file_path, line, and column must be provided together for position-based rename", None));
+    }
+    if line == Some(0) || column == Some(0) {
+        return Err(McpError::invalid_params("line and column must be 1-based positive integers", None));
+    }
+    let step = crate::semantic::rename::plan::Step {
+        symbol: (!symbol_name.is_empty()).then(||symbol_name.to_owned()), new: new_name.to_owned(),
+        file: file_path.map(str::to_owned), line, column, kind, ..Default::default()
     };
-
-    let project = project_path.to_path_buf();
-    let symbol = symbol_name.to_string();
-    let new = new_name.to_string();
-    let preview = with_semantic(semantic, "rename_symbol", move |service| {
-        match position {
-            Some((file, line, column)) => {
-                service.rename_by_position(&project, &file, line, column, &symbol, &new)
-            }
-            None => service.rename_by_name(&project, &symbol, &new, sweep_budget()),
-        }
-        .map_err(rename_mcp_error)
-    })
-    .await?;
-
-    if preview.edits.is_empty() && preview.file_moves.is_empty() {
-        return Ok(CallToolResult::success(vec![Content::text(format!(
-            "Rename '{}' → '{}' produced no edits.",
-            symbol_name, new_name
-        ))]));
-    }
-
-    let mut out = format!(
-        "Rename preview for '{}' → '{}' (no files modified):\n\n",
-        symbol_name, new_name
-    );
-
-    if !preview.edits.is_empty() {
-        out.push_str(&format!("Text edits ({}):\n", preview.edits.len()));
-        for edit in &preview.edits {
-            out.push_str(&format!("  {}\n", edit));
-        }
-    }
-
-    if !preview.file_moves.is_empty() {
-        out.push_str(&format!(
-            "\nFile system changes ({}):\n",
-            preview.file_moves.len()
-        ));
-        for mv in &preview.file_moves {
-            out.push_str(&format!("  {}\n", mv));
-        }
-    }
-
-    // A rename that silently misses call sites is worse than a refusal: the preview
-    // reads as complete, and what it left behind surfaces only at the next build.
-    out.push_str(
-        "\nNote: rust-analyzer's rename can miss occurrences inside macro bodies \
-         (e.g. vec![Foo { .. }]). Cross-check with `grep -rn '\\bsymbol\\b'` before applying.\n",
-    );
-
-    Ok(CallToolResult::success(vec![Content::text(out)]))
+    mover_with_semantic(semantic, directory, crate::semantic::mover::MoverRequest::Rename {
+        steps: vec![step], atomic: false,
+    }, apply, show_edits).await
 }
 
 /// Run a mover request (`move_item`, `rename_crate`) and answer with JSON:
@@ -452,22 +369,13 @@ fn mover_mcp_error(error: anyhow::Error) -> McpError {
     let message = format!("{error:#}");
     let data = error.downcast_ref::<crate::semantic::mover::ApplyFailure>()
         .map(|failure| serde_json::json!({ "apply_state": failure }));
-    if message.starts_with(crate::semantic::mover::REFUSED)
+    if is_rename_invalid_params(&message) || message.contains("rename plan:")
+        || message.starts_with(crate::semantic::mover::REFUSED)
         || message.contains("file changed while preparing the edit")
     {
         McpError::invalid_params(message, data)
     } else {
         McpError::internal_error(message, data)
-    }
-}
-
-fn rename_mcp_error(error: anyhow::Error) -> McpError {
-    let message = format!("Rename failed: {}", error);
-
-    if is_rename_invalid_params(&message) {
-        McpError::invalid_params(message, None)
-    } else {
-        McpError::internal_error(message, None)
     }
 }
 
@@ -854,6 +762,9 @@ mod tests {
             None,
             None,
             None,
+            None,
+            false,
+            false,
         )
         .await;
         assert!(result.is_err());
@@ -871,6 +782,9 @@ mod tests {
             Some("src/lib.rs"),
             Some(1),
             None,
+            None,
+            false,
+            false,
         )
         .await;
         assert!(result.is_err());
@@ -888,6 +802,9 @@ mod tests {
             Some("src/lib.rs"),
             Some(0),
             Some(1),
+            None,
+            false,
+            false,
         )
         .await;
         assert!(result.is_err());

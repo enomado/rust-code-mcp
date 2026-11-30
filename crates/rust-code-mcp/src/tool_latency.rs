@@ -103,6 +103,7 @@ const ANALYSIS_TOOLS: &[&str] = &[
     "find_definition",
     "find_references",
     "rename_symbol",
+    "rename_batch",
     "move_item",
     "rename_crate",
 ];

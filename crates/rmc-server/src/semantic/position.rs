@@ -87,6 +87,14 @@ pub(crate) struct SweepBudget {
     deadline: Option<std::time::Instant>,
 }
 
+/// Shared served-query budget, including exact rename candidate resolution.
+pub(crate) fn sweep_duration() -> std::time::Duration {
+    let secs = std::env::var("RMC_SWEEP_BUDGET_SECS").ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|secs| secs.is_finite() && *secs >= 0.0).unwrap_or(30.0);
+    std::time::Duration::from_secs_f64(secs)
+}
+
 impl SweepBudget {
     pub(crate) fn unlimited() -> Self {
         Self {

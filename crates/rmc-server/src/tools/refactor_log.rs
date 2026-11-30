@@ -60,13 +60,11 @@ impl Call {
         operation: &str,
         arguments: Option<&serde_json::Map<String, Value>>,
     ) -> Option<Self> {
-        if !matches!(operation, "rename_symbol" | "move_item" | "rename_crate"
+        if !matches!(operation, "rename_symbol" | "rename_batch" | "move_item" | "rename_crate"
             | "item_mv" | "mod_mv" | "file_mv") {
             return None;
         }
-        let mode = if operation == "rename_symbol" {
-            "preview"
-        } else {
+        let mode = {
             match arguments.and_then(|args| args.get("apply")) {
                 None | Some(Value::Null) | Some(Value::Bool(false)) => "preview",
                 Some(Value::Bool(true)) => "apply",
@@ -302,6 +300,17 @@ fn failure_with_data(code: i64, message: &str, data: Option<&Value>, unknown_dis
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rename_modes_follow_the_apply_flag() {
+        for name in ["rename_symbol","rename_batch"] {
+            let args=json!({"apply":true});
+            let call=Call::start("daemon",1,json!(1),name,args.as_object()).unwrap();
+            assert_eq!(call.mode,"apply");
+            let call=Call::start("daemon",1,json!(2),name,None).unwrap();
+            assert_eq!(call.mode,"preview");
+        }
+    }
 
     #[test]
     fn errors_preserve_only_known_disk_evidence() {

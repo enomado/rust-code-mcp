@@ -47,20 +47,28 @@ pub(crate) struct FindReferencesParams {
 }
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct RenameSymbolParams {
+    /// Write the checked plan. Default false: preview only.
+    pub apply: Option<bool>,
+    /// Include deleted/inserted text and resource contents.
+    pub show_edits: Option<bool>,
+    /// Optional LSP kind name filtering exact symbol candidates.
+    pub kind: Option<String>,
+
     #[schemars(description = "Cargo target triple (or absolute target JSON path). Omit to use Cargo configuration, including build.target. Explicit targets have separate cached analysis contexts; files and the workspace writer lock remain shared.")]
     pub target: Option<String>,
-    #[schemars(description = "Symbol leaf name to rename. Ambiguous names are rejected unless file_path, line, and column select a concrete position.")]
+    #[schemars(description = "Exact symbol name/path to rename. At a concrete position an empty string asks the Rust lexer to infer the identifier. Ambiguous names are refused.")]
     pub symbol_name: String,
     #[schemars(description = "New name for the symbol (valid Rust identifier)")]
     pub new_name: String,
     #[schemars(description = "Project root directory containing Cargo.toml")]
     pub directory: String,
-    #[schemars(description = "Optional file path for position-based disambiguation. Provide together with line and column; relative paths are resolved from directory.")]
+    #[schemars(description = "Optional candidate file filter. With line and column selects a position. Relative paths are resolved from directory.")]
     pub file_path: Option<String>,
     #[schemars(description = "Optional 1-based line for position-based disambiguation. Provide together with file_path and column.")]
     pub line: Option<u32>,
-    #[schemars(description = "Optional 1-based column for position-based disambiguation. Provide together with file_path and line.")]
+    #[schemars(description = "Optional 1-based UTF-8 byte column for position-based disambiguation. Provide together with file_path and line.")]
     pub column: Option<u32>,
 }
 
@@ -152,4 +160,17 @@ pub(crate) struct GetSimilarCodeParams {
         description = "Embedding profile; default local-cpu-small (must match the index)."
     )]
     pub embedding_profile: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RenameBatchParams {
+    pub directory: String,
+    pub target: Option<String>,
+    /// All steps refer to the untouched tree. Resource operations are refused.
+    pub steps: Vec<crate::semantic::rename::plan::Step>,
+    /// Write only after all steps and merging succeed. Default false.
+    pub apply: Option<bool>,
+    /// Include deleted/inserted text in the JSON response.
+    pub show_edits: Option<bool>,
 }

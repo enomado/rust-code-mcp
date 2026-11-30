@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use ra_ap_ide::{
-    Analysis, FilePosition, FileSystemEdit, Query, RenameConfig, SourceChange,
+    Analysis, FilePosition, Query, RenameConfig, SourceChange,
 };
 use ra_ap_vfs::Vfs;
 
 use super::position;
+pub(crate) mod plan;
 
 /// A single text edit to apply to a file
 #[derive(Debug, Clone)]
@@ -36,31 +37,11 @@ impl std::fmt::Display for RenameEdit {
     }
 }
 
-/// A file move/create as part of a rename (e.g. renaming a module renames a file)
-#[derive(Debug, Clone)]
-pub(crate) struct RenameFileMove {
-    pub from: PathBuf,
-    pub to_anchor: PathBuf,
-    pub to_path: String,
-}
-
-impl std::fmt::Display for RenameFileMove {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "move: {} → (anchor: {}) {}",
-            self.from.display(),
-            self.to_anchor.display(),
-            self.to_path,
-        )
-    }
-}
-
 /// Preview of a rename operation
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RenamePreview {
     pub edits: Vec<RenameEdit>,
-    pub file_moves: Vec<RenameFileMove>,
+    pub plan: super::mover::MoveEdit,
 }
 
 /// Rename the symbol at the given symbol-name. Returns a preview without touching disk.
@@ -156,8 +137,8 @@ pub(crate) fn rename_by_name(
     // One character into the identifier, not at its first byte: a field asked
     // at its first character answers nothing in rust-analyzer (see
     // `position::collect_by_token_scan`). Single-character names have no inside.
-    let column = if leaf.len() > 1 {
-        target.column + 1
+    let column = if leaf.chars().count() > 1 {
+        target.column + leaf.chars().next().unwrap().len_utf8() as u32
     } else {
         target.column
     };
@@ -283,7 +264,7 @@ fn verify_expected_symbol_at_position(
     let token = identifier_at_offset(&text, offset)
         .ok_or_else(|| anyhow::anyhow!("position is not on an identifier token"))?;
 
-    if token != expected {
+    if token.trim_start_matches("r#") != expected.trim_start_matches("r#") {
         anyhow::bail!("position is on '{}', not '{}'", token, expected);
     }
 
@@ -291,32 +272,13 @@ fn verify_expected_symbol_at_position(
 }
 
 fn identifier_at_offset(text: &str, offset: usize) -> Option<&str> {
-    let bytes = text.as_bytes();
-    let probe = if offset < bytes.len() {
-        offset
-    } else {
-        offset.checked_sub(1)?
-    };
-
-    if !is_rust_ident_byte(bytes.get(probe).copied()?) {
-        return None;
-    }
-
-    let mut start = probe;
-    while start > 0 && is_rust_ident_byte(bytes[start - 1]) {
-        start -= 1;
-    }
-
-    let mut end = probe + 1;
-    while end < bytes.len() && is_rust_ident_byte(bytes[end]) {
-        end += 1;
-    }
-
-    text.get(start..end)
-}
-
-fn is_rust_ident_byte(byte: u8) -> bool {
-    byte == b'_' || byte.is_ascii_alphanumeric()
+    if !text.is_char_boundary(offset) { return None; }
+    let parse = ra_ap_syntax::SourceFile::parse(text, ra_ap_ide::Edition::CURRENT);
+    parse.syntax_node().descendants_with_tokens().filter_map(|e| e.into_token())
+        .find(|t| matches!(t.kind(), ra_ap_syntax::SyntaxKind::IDENT | ra_ap_syntax::SyntaxKind::LIFETIME_IDENT)
+            && usize::from(t.text_range().start()) <= offset
+            && offset < usize::from(t.text_range().end()))
+        .and_then(|t| text.get(usize::from(t.text_range().start())..usize::from(t.text_range().end())))
 }
 
 fn source_change_to_preview(
@@ -325,6 +287,7 @@ fn source_change_to_preview(
     change: SourceChange,
 ) -> Result<RenamePreview> {
     let mut preview = RenamePreview::default();
+    preview.plan = plan::source_edit(analysis, vfs, &change)?;
 
     for (file_id, (text_edit, _snippet)) in &change.source_file_edits {
         let vfs_path = vfs.file_path(*file_id);
@@ -349,52 +312,6 @@ fn source_change_to_preview(
                 end_column: end.col + 1,
                 new_text: indel.insert.clone(),
             });
-        }
-    }
-
-    for fs_edit in &change.file_system_edits {
-        match fs_edit {
-            FileSystemEdit::CreateFile { dst, .. } => {
-                let anchor_path = vfs
-                    .file_path(dst.anchor)
-                    .as_path()
-                    .map(|p| p.to_path_buf().into())
-                    .unwrap_or_else(PathBuf::new);
-                preview.file_moves.push(RenameFileMove {
-                    from: PathBuf::new(),
-                    to_anchor: anchor_path,
-                    to_path: dst.path.clone(),
-                });
-            }
-            FileSystemEdit::MoveFile { src, dst } => {
-                let src_path = vfs
-                    .file_path(*src)
-                    .as_path()
-                    .map(|p| p.to_path_buf().into())
-                    .unwrap_or_else(PathBuf::new);
-                let anchor_path = vfs
-                    .file_path(dst.anchor)
-                    .as_path()
-                    .map(|p| p.to_path_buf().into())
-                    .unwrap_or_else(PathBuf::new);
-                preview.file_moves.push(RenameFileMove {
-                    from: src_path,
-                    to_anchor: anchor_path,
-                    to_path: dst.path.clone(),
-                });
-            }
-            FileSystemEdit::MoveDir { src, src_id: _, dst } => {
-                let anchor_path = vfs
-                    .file_path(dst.anchor)
-                    .as_path()
-                    .map(|p| p.to_path_buf().into())
-                    .unwrap_or_else(PathBuf::new);
-                preview.file_moves.push(RenameFileMove {
-                    from: PathBuf::from(src.path.as_str()),
-                    to_anchor: anchor_path,
-                    to_path: dst.path.clone(),
-                });
-            }
         }
     }
 

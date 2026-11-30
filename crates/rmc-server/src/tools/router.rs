@@ -36,7 +36,7 @@ use rmcp::{
 use crate::tools::params::{
     AnalyzeComplexityParams, FileContentParams, FindDefinitionParams, FindReferencesParams,
     GetCallGraphParams, GetDependenciesParams, GetSimilarCodeParams, MoveItemParams,
-    RenameCrateParams, RenameSymbolParams, SearchParams, TransferParams,
+    RenameBatchParams, RenameCrateParams, RenameSymbolParams, SearchParams, TransferParams,
 };
 
 /// Main tool router struct
@@ -182,33 +182,22 @@ impl SearchToolRouter {
         .await
     }
 
-    /// Preview a rename of a symbol across the project (read-only, no files modified)
-    #[tool(
-        description = "Preview renaming a Rust symbol project-wide using rust-analyzer. Returns the set of edits and file moves WITHOUT modifying any files. If symbol_name is ambiguous, rerun with file_path, line, and column from the candidate list. Caveat: rust-analyzer's rename can miss occurrences inside macro bodies (e.g. vec![]) — cross-check with grep before applying."
-    )]
-    async fn rename_symbol(
-        &self,
-        Parameters(RenameSymbolParams {
-            target,
-            symbol_name,
-            new_name,
-            directory,
-            file_path,
-            line,
-            column,
-        }): Parameters<RenameSymbolParams>,
-    ) -> Result<CallToolResult, McpError> {
-        let semantic = self.semantic_on_target(target.as_deref())?;
-        crate::tools::endpoints::analysis::rename_symbol_with_semantic(
-            &semantic,
-            &symbol_name,
-            &new_name,
-            &directory,
-            file_path.as_deref(),
-            line,
-            column,
-        )
-        .await
+    /// Checked semantic rename, preview by default.
+    #[tool(description = "Rename an exact Rust symbol. JSON preview by default; apply=true writes through the checked workspace writer, including module files. Position uses 1-based UTF-8 byte columns; file_path alone filters name candidates. Optional kind uses LSP kind names. Macro-body coverage is limited; inspect remaining names. Details: TOOLS.md.")]
+    async fn rename_symbol(&self, Parameters(p): Parameters<RenameSymbolParams>) -> Result<CallToolResult, McpError> {
+        let semantic = self.semantic_on_target(p.target.as_deref())?;
+        crate::tools::endpoints::analysis::rename_symbol_with_semantic(&semantic,
+            &p.symbol_name, &p.new_name, &p.directory, p.file_path.as_deref(), p.line, p.column,
+            p.kind, p.apply.unwrap_or(false), p.show_edits.unwrap_or(false)).await
+    }
+
+    /// All atomic steps are computed against the same source snapshot.
+    #[tool(description = "Atomic rename batch: exact symbol/file/kind or position steps, and ident/confine sweeps. Compute on the untouched tree, merge shorthand edits, refuse conflicts and resource operations before writing. apply defaults false. Sequential module renames use rename_symbol calls, following returned moves. Details: TOOLS.md.")]
+    async fn rename_batch(&self, Parameters(p): Parameters<RenameBatchParams>) -> Result<CallToolResult, McpError> {
+        let semantic = self.semantic_on_target(p.target.as_deref())?;
+        crate::tools::endpoints::analysis::mover_with_semantic(&semantic, &p.directory,
+            crate::semantic::mover::MoverRequest::Rename { steps:p.steps, atomic:true },
+            p.apply.unwrap_or(false), p.show_edits.unwrap_or(false)).await
     }
 
     /// Move an item into another module (writes files only with apply=true)

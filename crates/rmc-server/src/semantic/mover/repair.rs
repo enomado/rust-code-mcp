@@ -156,7 +156,7 @@ pub(super) fn complete(analysis: &Analysis, db: &RootDatabase, vfs: &Vfs, root: 
             (def, leaf, Some(module(db, destination)?))
         }
         MoverRequest::RenameCrate { crate_name, .. } => (hir::ModuleDef::Module(module(db, crate_name)?), crate_name.as_str(), None),
-        MoverRequest::Transfer(_) => return Ok(()),
+        MoverRequest::Transfer(_) | MoverRequest::Rename { .. } => return Ok(()),
     };
     // Navigation identifies source tokens in cfg(test) and alternate target
     // identities, just as position::collect_library_refs does for library uses.

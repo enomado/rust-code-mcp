@@ -19,7 +19,7 @@ pub(crate) mod position;
 #[cfg(test)]
 mod post_refresh_probe;
 mod reload_in_place;
-mod rename;
+pub(crate) mod rename;
 mod surface;
 mod tree_watch;
 mod units;
@@ -3209,6 +3209,7 @@ impl SemanticService {
         self.with_project(project_path, LoadKind::Full, |root, analysis, vfs, indexes| {
             match request {
                 mover::MoverRequest::Transfer(request) => mover::transfer::compute(root, request),
+                mover::MoverRequest::Rename { steps, atomic } => rename::plan::compute(analysis, indexes.db, vfs, indexes.words, root, steps, *atomic),
                 _ => mover::compute(analysis, indexes.db, vfs, root, request),
             }
         })

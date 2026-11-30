@@ -55,7 +55,7 @@ pub(crate) struct Directory {
     pub subdirectories: Vec<PathBuf>,
 }
 
-pub(super) fn directory_entries(path: &Path) -> Result<(Vec<PathBuf>,Vec<PathBuf>)> {
+pub(crate) fn directory_entries(path: &Path) -> Result<(Vec<PathBuf>,Vec<PathBuf>)> {
     let mut entries = Vec::new();
     let mut directories = Vec::new();
     for entry in walkdir::WalkDir::new(path).min_depth(1) {

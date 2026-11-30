@@ -56,13 +56,15 @@ use tokio::time::{Instant, MissedTickBehavior};
 /// Repeated after the first call wrote them, the second would be computed on
 /// the moved code — a refusal at best, a second edit at worst. Their dry runs
 /// are not repeated either: the relay sees the tool, not its `apply`.
-pub(super) const STATE_CHANGING_TOOLS: [&str; 9] = [
+pub(super) const STATE_CHANGING_TOOLS: [&str; 11] = [
     "index_codebase",
     "clear_cache",
     "clear_runtime",
     "build_hypergraph",
     "move_item",
     "rename_crate",
+    "rename_symbol",
+    "rename_batch",
     "mod_mv",
     "file_mv",
     "item_mv",
@@ -804,20 +806,20 @@ mod tests {
             first.from_host(&request(5, false));
             first.from_daemon(&line(json!({"id": 5, "error": {"code": -32602,
                 "message": "failed to deserialize parameters: secret input"}})));
-            // Read-only rename can be replayed once. Its diagnostic call key
-            // stays the same and the response names attempt 2.
+            // Rename may write, so even its preview is never replayed.
             first.from_host(&call(6, "rename_symbol"));
-            let key = first.pending[0].refactor.as_ref().unwrap().memory_tag();
-            first.replay();
-            assert_eq!(first.pending[0].refactor.as_ref().unwrap().memory_tag(), key);
+            let lost = first.replay();
+            assert_eq!(ids_of(&lost.to_host), vec![json!(6)]);
+            assert!(!ids_of(&lost.to_daemon).contains(&json!(6)));
             first.from_daemon(&answer(6));
         });
         let log = String::from_utf8(bytes.0.lock().unwrap().clone()).unwrap();
         assert!(!log.contains("secret") && !log.contains("not logged"), "{log}");
         for expected in ["outcome=\"analyzer_refused\"", "outcome=\"invalid_params\"", "outcome=\"timeout\"",
-            "outcome=\"transport_lost\"", "outcome=\"response_lost\"", "disk_state=\"unknown\"", "attempt=2"] {
+            "outcome=\"transport_lost\"", "outcome=\"response_lost\"", "disk_state=\"unknown\""] {
             assert!(log.contains(expected), "missing {expected}: {log}");
         }
+        assert!(!log.contains("phase=\"retry\""), "refactor calls must never replay: {log}");
         assert_eq!(log.matches("phase=\"start\"").count(), 6, "{log}");
     }
 

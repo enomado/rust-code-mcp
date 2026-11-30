@@ -52,6 +52,7 @@ use ra_ap_vfs::Vfs;
 /// spells them — there is no cursor.
 #[derive(Debug, Clone)]
 pub(crate) enum MoverRequest {
+    Rename { steps: Vec<super::rename::plan::Step>, atomic: bool },
     Transfer(transfer::Request),
     /// Move `item` (`krate::a::foo`) into the existing module `destination`
     /// (`krate::b`).
@@ -65,6 +66,7 @@ impl MoverRequest {
     /// For logs and error text.
     pub(crate) fn describe(&self) -> String {
         match self {
+            MoverRequest::Rename { steps, .. } => format!("rename {} step(s)", steps.len()),
             MoverRequest::Transfer(request) => format!("{} {} transfer(s)", if request.modules { "mod_mv" } else { "file_mv" }, request.moves.len()),
             MoverRequest::MoveItem { item, destination } => {
                 format!("move `{item}` into `{destination}`")
@@ -132,6 +134,7 @@ pub(crate) fn compute(analysis: &Analysis, db: &ra_ap_ide::RootDatabase, vfs: &V
     // `?` on the outer `Cancellable` keeps `Cancelled` in the error chain, so
     // a refresh landing under the query asks it again (`is_cancellation`).
     let change = match request {
+        MoverRequest::Rename { .. } => anyhow::bail!("rename requests need word indexes"),
         MoverRequest::Transfer(_) => anyhow::bail!("transfer requests need the workspace root"),
         MoverRequest::MoveItem { item, destination } => {
             analysis.move_item_to_module(item, destination, &insert_use_config())?

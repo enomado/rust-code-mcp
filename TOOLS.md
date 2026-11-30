@@ -11,7 +11,8 @@ Complete reference for all MCP tools provided by rust-code-mcp.
 | [`read_file_content`](#read_file_content) | Query | Read file contents |
 | [`find_definition`](#find_definition) | Analysis | Locate symbol definitions by name |
 | [`find_references`](#find_references) | Analysis | Find all usages of a symbol by name |
-| [`rename_symbol`](#rename_symbol) | Analysis | Preview renaming a symbol project-wide (no files modified) |
+| [`rename_symbol`](#rename_symbol) | Analysis | Checked JSON rename preview/apply, including module resources |
+| [`rename_batch`](#rename_batch) | Analysis | Atomic rename plans, shorthand merge and confined identifier sweeps |
 | [`move_item`](#move_item) | Analysis | Move an item into another module; writes files with `apply=true` |
 | [`rename_crate`](#rename_crate) | Analysis | Rename a workspace crate in `.rs` files; writes with `apply=true` |
 | [`get_dependencies`](#get_dependencies) | Analysis | List imports for a file |
@@ -208,72 +209,89 @@ Found 21 reference(s) for 'RustParser':
 
 ### rename_symbol
 
-Preview a project-wide rename of a Rust symbol using rust-analyzer. **Read-only** — returns the set of edits and file moves that *would* be applied, without modifying any files. Apply the edits yourself if the preview looks correct.
+Checked project-wide Rust rename. Preview is the default (`apply=false`): it
+computes the plan without changing source files or Git. `apply=true` publishes
+through the same workspace/file locks, source-byte checks, recovery and analysis
+refresh as `move_item`. Resource operations include module files, whole module
+subtrees, binary assets and empty directories. The next semantic query sees the
+new tree. Do not replay a call after losing its response; inspect disk first.
+Publication is recoverable, not crash-atomic; failure data is the shared
+`apply_state` described under `move_item`.
 
-The symbol is resolved by exact leaf name, the way `find_definition` with `exact=true` resolves it: a struct field, a `Type::method` / `Trait::method` path (`App::new` — not `Other::new`) and a module path are accepted. If multiple symbols share the name, the call fails with an "Ambiguous symbol" error and lists actionable candidates; if the field sweep behind the lookup runs out of `RMC_SWEEP_BUDGET_SECS`, the call is refused rather than guessed. Rerun with `file_path`, `line`, and `column` from the candidate list to disambiguate. rust-analyzer may also refuse the rename (e.g. for keywords, fields of trait impls in foreign crates, or names that would conflict).
+| Parameter | Meaning |
+|---|---|
+| `directory` | Absolute Cargo workspace root |
+| `symbol_name`, `new_name` | Exact current symbol/path and new Rust name |
+| `file_path` | Optional workspace-relative or absolute candidate file filter |
+| `kind` | Optional LSP kind name: `module`, `struct`, `enum`, `function`, `method`, `field`, `constant`, `interface`, `enum-member`, `variable`, `type-param`; also `type-alias`, `union` |
+| `line`, `column` | Together with file_path: 1-based UTF-8 **byte** coordinates. The token must match symbol_name. At a concrete position, an empty symbol_name asks the Rust lexer to read the identifier. |
+| `target` | Optional Cargo target; the shared target-context rules below apply |
+| `apply` | Default false; write and synchronize analysis when true |
+| `show_edits` | Include deleted/inserted text and resource contents in JSON |
 
-> **Caveat:** rust-analyzer's rename can silently miss occurrences inside macro bodies (e.g. `vec![Foo { .. }]`). The preview reflects exactly what rust-analyzer reports — this tool does not add a textual fallback. **Cross-check with `grep -rn '\bsymbol\b'` before applying any edits**, especially when the symbol appears inside `macro_name![ ... ]` invocations.
+Name search uses the exact `find_definition` resolver, including fields and
+`Type::method` paths. Multiple candidates or an incomplete sweep are refused;
+file/kind filters must leave exactly one candidate. A position bypasses name
+search while retaining the expected-token and optional kind checks. Unicode and
+raw identifiers are supported. rust-analyzer may refuse keywords/foreign items;
+it does not reliably detect local shadowing or every macro-body reference.
+Inspect remaining old names and compile affected targets after applying.
 
-**Also useful as a dry-run probe** (beyond actually renaming):
-
-- **Exact reference inventory.** Pass `new_name = symbol_name` to get every byte-precise reference RA can resolve — including method calls, trait-impl headers, `use` paths, and macro-expanded refs RA can trace. Stricter than `who_uses`, narrower than `find_references` (which also catches comments / docs).
-- **Refactor legality check.** RA refuses keywords, foreign-crate items, and identifier conflicts. The refusal reason tells you whether a refactor is even possible before you commit.
-- **Dead-symbol verification.** If the only edit is the definition site, the symbol is truly unreferenced — even by macro-expanded callers that `who_uses` may miss.
-- **Cross-crate blast radius.** Group edits by crate path prefix to see whether a change is internal or touches a public API.
-- **Trait dispatch enumeration.** Renaming a trait method returns every `impl` method and every dispatch site, including RA-resolvable `dyn T` calls.
-- **Module / file rename preview.** `file_moves` shows the required filesystem reorganization for module-level renames.
-
-See `skills/rmc-rename-symbol/SKILL.md` for the full workflow.
-
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `symbol_name` | string | Yes | Symbol leaf name to rename — must match exactly unless `file_path`/`line`/`column` selects a concrete position |
-| `new_name` | string | Yes | New name (must be a valid Rust identifier) |
-| `directory` | string | Yes | Project root directory containing Cargo.toml |
-| `file_path` | string | No | Optional file path for position-based disambiguation. Relative paths are resolved from `directory`; must be provided with `line` and `column`. |
-| `line` | integer | No | Optional 1-based line for position-based disambiguation; must be provided with `file_path` and `column`. |
-| `column` | integer | No | Optional 1-based column for position-based disambiguation; must be provided with `file_path` and `line`. |
-
-**Example:**
 ```json
-{
-  "symbol_name": "parse_file",
-  "new_name": "parse_source_file",
-  "directory": "/path/to/project"
-}
+{"directory":"/path/to/project","symbol_name":"App::new",
+ "new_name":"create","apply":false,"show_edits":true}
 ```
 
-**Disambiguated example:**
-```json
-{
-  "symbol_name": "Engine",
-  "new_name": "ChartEngine",
-  "directory": "/path/to/project",
-  "file_path": "/path/to/project/crates/chart-engine-sdk/src/engine.rs",
-  "line": 26,
-  "column": 11
-}
-```
+The JSON answer has `applied`, `changed` (path/edit count, plus `changes` when
+requested), `resources` (create/delete/replace, byte sizes, optional contents),
+`directories`, `moves` (absolute source/destination pairs), `notes`, `written`
+and `taken_in_directly`. A rename-to-self preview can inspect RA's reference
+edits. `moves` is also how sequential clients follow original file paths.
 
-**Returns:** A list of text edits (file:start_line:start_col-end_line:end_col → new_text) and any file system moves rust-analyzer would perform (e.g. when renaming a module that owns its own file).
+### rename_batch
 
-**Example output:**
-```
-Rename preview for 'parse_file' → 'parse_source_file' (no files modified):
+Atomic semantic rename batch on the same analysis context and source snapshot.
+Parameters: `directory`, optional `target`, `steps`, `apply` (default false),
+`show_edits`. Answer and checked writer are the same as `rename_symbol`.
 
-Text edits (4):
-  /path/to/project/src/parser/mod.rs:121:12-121:22 → "parse_source_file"
-  /path/to/project/src/parser/mod.rs:148:9-148:19 → "parse_source_file"
-  /path/to/project/src/indexing/indexer_core.rs:64:30-64:40 → "parse_source_file"
-  /path/to/project/src/indexing/indexer_core.rs:88:23-88:33 → "parse_source_file"
-```
+A step has `new` and either `symbol` (optionally filtered by `file` and `kind`),
+or `file`, `line` and exactly one of `column` (UTF-8 bytes) / `character`
+(UTF-16 code units), all 1-based. Exact matching and ambiguity refusal are the
+same as single rename. `old` with file/line locates a Rust identifier on that
+line at execution time. Unknown step fields are rejected.
+
+All atomic steps see the untouched tree. Identical edits are deduplicated;
+conflicting replacements and overlaps fail before writing. Struct shorthand
+merges field/local renames to `field: local` (or a single name when equal),
+including RA's paired insertion form. A redundant ` as Name` alias at the end
+of a replacement is folded. Other boundary insertions are conflicts.
+Resource operations are refused in atomic mode: use sequential `rename_symbol`
+calls for modules and follow `moves`. Every failed atomic step leaves the whole
+batch unwritten; `--keep-going` in clients never enables partial atomic writes.
+
+A sweep step is `{ "file":"src/a.rs", "ident":"old", "new":"new",
+"confine":["src/a.rs"] }`. It tries Rust code occurrences with semantic rename,
+deduplicates covered uses, and reports refused/escaping occurrences in `notes`.
+`confine` defaults to the file; edits outside it and resource operations are
+excluded. Ordinary comments/strings are left alone. Inspect destination names
+for shadowing before a sweep; inspect escaping names and compile afterwards.
+
+The supported Python entry points are `ra.py rename`, `ra.py rename-batch`
+(`FILE LINE OLD NEW` spec) and `ra_rename_batch.py` (JSON plan, `--atomic`). They
+use shared MCP, accept `--target`, and never start another RA. Sequential apply
+refreshes analysis before the next step and follows moved files/directories;
+sequential dry-run previews independent steps against the original tree,
+without simulating prior writes. A plan depending on earlier renames can
+therefore fail in dry-run. Clients check advertised rename apply support before
+sending a call to an older installed daemon.
+
+See `skills/rmc-rename-symbol/SKILL.md` for the workflow.
 
 ---
 
 ### move_item
 
-**Cargo target context:** `find_definition`, `find_references`, `rename_symbol`,
+**Cargo target context:** `find_definition`, `find_references`, `rename_symbol`, `rename_batch`,
 `move_item`/`item_mv`, `rename_crate`, `mod_mv` and `file_mv` accept optional
 `target`: a Cargo target triple or an absolute target JSON specification path.
 Omit it to follow Cargo configuration (including `build.target`); config changes
