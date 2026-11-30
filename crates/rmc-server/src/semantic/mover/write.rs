@@ -175,7 +175,7 @@ fn write_with(
                         Err(error) => {
                             failure.cause.push_str(&format!("; retaining original failed: {}", error.error));
                             failure.backups.push(error.file.path().to_path_buf());
-                            std::mem::forget(error.file);
+                            std::mem::forget(error.file.into_temp_path());
                         }
                     }
                 } else {
@@ -305,14 +305,22 @@ mod tests {
         let results = std::thread::scope(|scope| {
             let threads: Vec<_> = [first, second].into_iter().map(|edit| {
                 let start = start.clone();
-                scope.spawn(move || { start.wait(); write_all(&edit) })
+                scope.spawn(move || {
+                    let expected = edit.files[0].after.clone();
+                    start.wait();
+                    (expected, write_all(&edit))
+                })
             }).collect();
             threads.into_iter().map(|thread| thread.join().unwrap()).collect::<Vec<_>>()
         });
-        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1, "{results:?}");
-        let failure = results.iter().find_map(|result| result.as_ref().err()).unwrap();
+        assert_eq!(results.iter().filter(|(_, result)| result.is_ok()).count(), 1, "{results:?}");
+        let (expected, _) = results.iter().find(|(_, result)| result.is_ok()).unwrap();
+        let failure = results.iter().find_map(|(_, result)| result.as_ref().err()).unwrap();
         assert_eq!(failure.disk_state, "unchanged");
-        assert_eq!(fs::read(dir.path().join("a.rs")).unwrap(), fs::read(dir.path().join("b.rs")).unwrap());
+        for name in ["a.rs", "b.rs"] {
+            assert_eq!(fs::read_to_string(dir.path().join(name)).unwrap(), *expected,
+                "the successful call published the other call's staging");
+        }
         assert_clean(dir.path());
     }
 
