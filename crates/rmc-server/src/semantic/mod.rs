@@ -3197,16 +3197,20 @@ impl SemanticService {
     /// ([`Self::take_in_written`]) before this returns — so the next request,
     /// whoever sends it, is computed against the text written here.
     ///
-    /// The write happens with no lock of the project held: the edit was
-    /// computed on a snapshot, and what keeps a change made since from being
-    /// overwritten is `write_all`'s check of every file against the text the
-    /// edit was computed on, not a lock nobody else's editor would take.
+    /// Applies for the canonical workspace hold a separate writer lock from
+    /// computation through synchronization. File locks also serialize batches
+    /// with overlapping paths from different workspace roots. Ordinary queries
+    /// keep their existing concurrency; these are not filesystem transactions.
     pub(crate) fn run_mover(
         &self,
         project_path: &Path,
         request: &mover::MoverRequest,
         apply: bool,
     ) -> Result<MoverOutcome> {
+        let _writer = if apply {
+            Some(mover::apply_lock(project_path)
+                .map_err(|error| mover::ApplyFailure::new(format!("{error:#}")))?)
+        } else { None };
         let edit = self.mover_edit(project_path, request)?;
         if !apply || edit.files.is_empty() {
             return Ok(MoverOutcome {
@@ -3215,15 +3219,45 @@ impl SemanticService {
                 taken_in_directly: 0,
             });
         }
-        let written = mover::write_all(&edit)?;
-        let taken_in_directly = self
-            .take_in_written(project_path, &written)
-            .with_context(|| {
-                format!(
-                    "the {} file(s) are written, but the analysis did not take them in",
-                    written.len()
-                )
-            })?;
+        let result = mover::write_all(&edit);
+        self.finish_mover_apply(project_path, request, edit, result)
+    }
+
+    /// Finish every write outcome, including a partial/rolled-back batch. A
+    /// failure never leaves the cached context eligible for the next request:
+    /// even restored files may keep their old mtime and length. The typed
+    /// outcome survives in anyhow for the endpoint and the diagnostic log.
+    fn finish_mover_apply(
+        &self,
+        project_path: &Path,
+        request: &mover::MoverRequest,
+        edit: mover::MoveEdit,
+        result: Result<Vec<PathBuf>, mover::ApplyFailure>,
+    ) -> Result<MoverOutcome> {
+        let result = result.and_then(|written| {
+            self.take_in_written(project_path, &written)
+                .map(|taken_in| (written.clone(), taken_in))
+                .map_err(|error| {
+                    let mut failure = mover::ApplyFailure::new(format!(
+                        "files were written but analysis synchronization failed: {error:#}"
+                    ));
+                    failure.uncertain = edit.files.iter().filter(|file| {
+                        std::fs::read_to_string(&file.path).ok().as_deref() != Some(file.after.as_str())
+                    }).map(|file| file.path.clone()).collect();
+                    failure.disk_state = if failure.uncertain.is_empty() { "applied" } else { "partial" };
+                    failure.written = written;
+                    failure
+                })
+        });
+        let (written, taken_in_directly) = match result {
+            Ok(done) => done,
+            Err(mut failure) => {
+                self.clear_project(project_path);
+                failure.analysis_state = "invalidated";
+                tracing::warn!("mover: {} in {}: {}", request.describe(), project_path.display(), failure);
+                return Err(failure.into());
+            }
+        };
         tracing::info!(
             "mover: {} in {}: {} file(s) written, {} taken in past the stamps",
             request.describe(),

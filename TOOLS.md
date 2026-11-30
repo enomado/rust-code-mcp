@@ -279,13 +279,13 @@ Move a Rust item (fn, struct, enum, trait, const, static, type alias, …) into 
 
 With `apply=true`:
 
-- **All or nothing.** Every file is checked against the text the edit was computed on (the analysis's text, not a second read of the disk); one that changed meanwhile refuses the whole edit — `file changed while preparing the edit`, nothing written. Files are staged beside themselves and renamed over the originals; a symbolic link is refused.
-- **Seen before the answer.** The analysis takes the written texts in before the call returns, so the next `move_item` — a batch of moves into one file — is computed against the text this one wrote. (A file rewritten twice within the kernel's timestamp tick keeps its stamp; such files are compared by text and patched in directly: `taken_in_directly`.)
+- **Checked, serialized writing with recovery.** Applies for a workspace are serialized through analysis synchronization; overlapping file batches also take writer locks. Every touched file is checked against the analysis text before staging and again before replacement; a stale text or symbolic link is refused. Unique sibling files stage the replacements and originals. A late rename failure rolls back earlier replacements while their text is still ours. An external edit or a failed rollback is preserved and reported, with original backups retained for recovery. This is not a multi-file atomic transaction: readers can see intermediate files, and process death or power loss is not rolled back.
+- **Seen before a successful answer.** A write failure invalidates the cached analysis so the next request loads the actual disk contents. If synchronization fails after writing, the error reports the written paths and invalidation; the files stay written. On success, the analysis takes the written texts in before the call returns, so the next `move_item` — a batch of moves into one file — is computed against the text this one wrote. (A file rewritten twice within the kernel's timestamp tick keeps its stamp; such files are compared by text and patched in directly: `taken_in_directly`.)
 - No file is created, moved or deleted. The destination module must exist; create it (file and `mod` line) first — the daemon sees new files by itself.
 
 Imports are added with rust-analyzer's default settings (`imports.granularity.group = crate`, `imports.prefix = crate`, grouped). Proc macros are not expanded in the daemon's analysis; a reference that exists only inside an attribute macro's expansion is not rewritten.
 
-The call is never repeated by the client relay on a new daemon (it writes files). The project is loaded `Full` if it is not already.
+The call is never repeated by the client relay on a new daemon (it writes files). After losing a response, inspect the source tree and query its current definitions before issuing a new apply: the operation has no idempotency token or exactly-once guarantee. The project is loaded `Full` if it is not already.
 
 **Parameters:**
 | Name | Type | Required | Description |
@@ -311,7 +311,7 @@ The call is never repeated by the client relay on a new daemon (it writes files)
 }
 ```
 
-Errors: rust-analyzer declining (`rust-analyzer refused to move …: <reason>` — a path naming no item, a name already taken in the destination) and a changed file are `invalid_params`.
+Errors: rust-analyzer declining (`rust-analyzer refused to move …: <reason>` — a path naming no item, a name already taken in the destination) and a changed file are `invalid_params`. Writing/synchronization failures carry an `ApplyFailure` outcome: `disk_state` (`unchanged`, `rolled_back`, `partial`, `applied`), `written`, `restored`, `uncertain`, retained `backups`, `analysis_state` and `retry_safe=false`. `written` lists replacements not restored; a path in `uncertain` may have changed externally. Check this outcome before any new apply.
 
 ---
 
@@ -321,7 +321,7 @@ Rename a workspace crate in Rust source, with rust-analyzer's `rename_crate`: ev
 
 `crate_name` is the lib name as `use` spells it (`my_crate`, not `my-crate`). A package whose bin shares the name is told apart by the lib; two packages with libs of the same name are refused.
 
-`apply`, all-or-nothing writing, the answer and the errors are as for [`move_item`](#move_item). On a large workspace the edit can take minutes and touch hundreds of files.
+`apply`, checked writing with recovery, the answer and the errors are as for [`move_item`](#move_item). On a large workspace the edit can take minutes and touch hundreds of files.
 
 **Parameters:**
 | Name | Type | Required | Description |

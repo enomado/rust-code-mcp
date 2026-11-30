@@ -21,15 +21,18 @@
 //! is where a language-server client splitting a line holding an emoji fused
 //! lines together.
 //!
-//! # Writing: all or nothing, and seen before the next query
+//! # Writing and recovery before the next request
 //!
-//! [`write_all`] refuses unless every file on disk is still exactly `before` —
-//! an edit computed on text since changed would land at shifted offsets and
-//! splice the file into garbage. Then each file is staged beside itself and
-//! renamed over. The caller then has the project take the written texts in
-//! (`SemanticService::take_in_written`) before answering: a batch of moves
-//! where the next is computed against the text as it was before the last one
-//! is exactly how fourteen moves into one file once produced an unusable file.
+//! [`write_all`] locks the touched files against other cooperating applies,
+//! checks their complete texts and stages unique siblings. A failed publish
+//! rolls back files already replaced, unless an external writer changed them;
+//! an [`ApplyFailure`] reports the residual paths and retained backups. This
+//! is recoverable multi-file writing, not an atomic filesystem transaction:
+//! readers can observe intermediate files, and process death is not rolled back.
+//! The caller synchronizes the analysis after success and invalidates it after
+//! failure, including changes with unchanged mtime and length. Apply calls for
+//! a workspace are serialized from computation through synchronization.
+//! A lost answer must not cause automatic replay (the relay forbids it).
 //!
 //! # What it does not do
 //!
@@ -37,9 +40,9 @@
 //! part of both changes, and one that has any is refused. Manifests, the
 //! package directory and the lock file of a crate rename are the caller's.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use ra_ap_ide::{Analysis, InsertUseConfig, SourceChange};
 use ra_ap_ide_db::imports::insert_use::{ImportGranularity, PrefixKind};
 use ra_ap_vfs::Vfs;
@@ -180,101 +183,8 @@ fn edit_of(analysis: &Analysis, vfs: &Vfs, change: SourceChange) -> Result<MoveE
     Ok(MoveEdit { files })
 }
 
-/// Write every file of `edit`, or none: refused unless each file on disk is
-/// still the text the edit was computed against. Returns the paths written.
-///
-/// Each file is staged as a hidden sibling (same directory, so the rename
-/// cannot cross a file system) with the original's permissions, and the
-/// stagings are renamed over the originals only after all of them exist and
-/// the originals are checked once more. What is left is a window between that
-/// check and the last rename — the same one an editor saving several files
-/// has; a rename failing inside it is reported with what was already written.
-pub(crate) fn write_all(edit: &MoveEdit) -> Result<Vec<PathBuf>> {
-    for file in &edit.files {
-        check_unchanged(file)?;
-    }
-    let mut staged: Vec<(PathBuf, &FileRewrite)> = Vec::with_capacity(edit.files.len());
-    let staging = (|| -> Result<()> {
-        for file in &edit.files {
-            let temp = staging_path(&file.path)?;
-            let permissions = std::fs::metadata(&file.path)
-                .with_context(|| format!("reading {}", file.path.display()))?
-                .permissions();
-            std::fs::write(&temp, &file.after)
-                .with_context(|| format!("staging {}", temp.display()))?;
-            staged.push((temp.clone(), file));
-            std::fs::set_permissions(&temp, permissions)
-                .with_context(|| format!("setting permissions of {}", temp.display()))?;
-        }
-        for file in &edit.files {
-            check_unchanged(file)?;
-        }
-        Ok(())
-    })();
-    if let Err(error) = staging {
-        for (temp, _) in &staged {
-            let _ = std::fs::remove_file(temp);
-        }
-        return Err(error.context("nothing written"));
-    }
-    let mut written = Vec::with_capacity(staged.len());
-    for (index, (temp, file)) in staged.iter().enumerate() {
-        if let Err(error) = std::fs::rename(temp, &file.path) {
-            for (left, _) in &staged[index..] {
-                let _ = std::fs::remove_file(left);
-            }
-            let done = written
-                .iter()
-                .map(|path: &PathBuf| path.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            anyhow::bail!(
-                "writing {} failed ({error}) after {} of {} file(s) were written: [{done}]; \
-                 inspect them before retrying",
-                file.path.display(),
-                written.len(),
-                staged.len()
-            );
-        }
-        written.push(file.path.clone());
-    }
-    Ok(written)
-}
-
-/// Refuse a file that is a symbolic link (the rename would replace the link,
-/// not its target) or whose text is no longer the edit's `before`.
-fn check_unchanged(file: &FileRewrite) -> Result<()> {
-    let meta = std::fs::symlink_metadata(&file.path)
-        .with_context(|| format!("reading {}", file.path.display()))?;
-    if meta.file_type().is_symlink() {
-        anyhow::bail!(
-            "{} is a symbolic link; refusing to write through it",
-            file.path.display()
-        );
-    }
-    let now = std::fs::read_to_string(&file.path)
-        .with_context(|| format!("reading {}", file.path.display()))?;
-    if now != file.before {
-        anyhow::bail!(
-            "file changed while preparing the edit: {}; nothing written",
-            file.path.display()
-        );
-    }
-    Ok(())
-}
-
-/// A hidden sibling of `path` the stamps ignore (not `*.rs`), unique to this
-/// process.
-fn staging_path(path: &Path) -> Result<PathBuf> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| anyhow::anyhow!("{} has no file name", path.display()))?;
-    Ok(path.with_file_name(format!(
-        ".{}.rmc-mover-{}.tmp",
-        name.to_string_lossy(),
-        std::process::id()
-    )))
-}
+mod write;
+pub(crate) use write::{ApplyFailure, apply_lock, write_all};
 
 #[cfg(test)]
 mod tests {
@@ -422,9 +332,20 @@ mod tests {
         workspace(root);
         let service = SemanticService::new();
 
-        let first = service
-            .run_mover(root, &move_item("base::a::foo", "base::b"), true)
-            .expect("first move");
+        let request = move_item("base::a::foo", "base::b");
+        let edit = service.mover_edit(root, &request).expect("first edit");
+        let stamps: Vec<_> = edit.files.iter().map(|file| {
+            (file.path.clone(), fs::metadata(&file.path).unwrap().modified().unwrap())
+        }).collect();
+        let written = write_all(&edit).expect("first write");
+        // At least the caller's path changes a -> b without changing length.
+        // Restore the old mtime exactly, not merely within a clock tick.
+        for (path, mtime) in stamps {
+            fs::File::options().write(true).open(path).unwrap().set_modified(mtime).unwrap();
+        }
+        let first = service.finish_mover_apply(root, &request, edit, Ok(written))
+            .expect("take in a write with equal mtime and length");
+        assert!(first.taken_in_directly > 0, "equal stamps were not exercised: {first:?}");
         assert!(!first.written.is_empty(), "{first:?}");
         let second = service
             .run_mover(root, &move_item("base::a::bar", "base::b"), true)
@@ -474,6 +395,58 @@ mod tests {
             .filter(|path| path.to_string_lossy().contains(".rmc-mover-"))
             .collect();
         assert!(staged.is_empty(), "stagings left behind: {staged:?}");
+    }
+
+    #[test]
+    fn a_sync_failure_reports_the_written_paths_and_the_next_request_reloads() {
+        let _analysis = holding_an_analysis();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        workspace(root);
+        let service = SemanticService::new();
+        let request = move_item("base::a::foo", "base::b");
+        let edit = service.mover_edit(root, &request).unwrap();
+        let written = write_all(&edit).unwrap();
+        let manifest = root.join("Cargo.toml");
+        let contents = fs::read(&manifest).unwrap();
+        // Writing succeeds; metadata refresh then fails on a concurrent
+        // manifest edit. The Rust files all remain exactly the published text.
+        fs::write(&manifest, "[workspace").unwrap();
+        let error = service.finish_mover_apply(root, &request, edit, Ok(written.clone())).unwrap_err();
+        let failure = error.downcast_ref::<ApplyFailure>().expect("typed apply outcome");
+        assert_eq!(failure.disk_state, "applied");
+        assert_eq!(failure.analysis_state, "invalidated");
+        assert_eq!(failure.written, written);
+        assert!(service.loaded_paths_for_test().is_empty());
+        fs::write(&manifest, contents).unwrap();
+        service.run_mover(root, &move_item("base::a::bar", "base::b"), true)
+            .expect("request after failed synchronization");
+        let b = read(root, "base/src/b.rs");
+        assert!(b.contains("fn foo") && b.contains("fn bar"), "{b}");
+    }
+
+    #[test]
+    fn a_stale_apply_invalidates_even_an_external_edit_with_equal_stamps() {
+        let _analysis = holding_an_analysis();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        workspace(root);
+        let service = SemanticService::new();
+        let request = move_item("base::a::foo", "base::b");
+        let edit = service.mover_edit(root, &request).unwrap();
+        let path = root.join("base/src/a.rs");
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        let theirs = read(root, "base/src/a.rs").replace("fn foo", "fn zip");
+        fs::write(&path, &theirs).unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+        let result = write_all(&edit);
+        let error = service.finish_mover_apply(root, &request, edit, result).unwrap_err();
+        let failure = error.downcast_ref::<ApplyFailure>().unwrap();
+        assert_eq!(failure.disk_state, "unchanged");
+        assert_eq!(failure.analysis_state, "invalidated");
+        assert_eq!(fs::read_to_string(path).unwrap(), theirs);
+        service.mover_edit(root, &move_item("base::a::zip", "base::b"))
+            .expect("new symbol after cache invalidation");
     }
 
     fn walkdir(root: &Path) -> Vec<PathBuf> {
