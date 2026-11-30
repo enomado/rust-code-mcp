@@ -187,16 +187,21 @@ pub(crate) fn package_manifests(workspace: &ProjectWorkspace) -> HashSet<PathBuf
 pub(crate) type Loaded = (AnalysisHost, Vfs, SourceLayout);
 
 /// Load a Cargo project for semantic analysis
-///
-/// Uses no_deps=true for fast loading (~120ms).
-/// Only local project code is analyzed.
-pub(crate) fn load_project(path: &Path) -> Result<Loaded> {
-    load_project_with_config(path, fast_project_cargo_config())
+/// A full load includes dependency edges; a fast load uses no_deps=true.
+/// An omitted target follows Cargo configuration without overriding it.
+pub(crate) fn load_project_for_target(path: &Path, full: bool, target: Option<&str>) -> Result<Loaded> {
+    load_project_with_config(path, cargo_config_for_target(full, target)?)
 }
 
-/// Load a Cargo project with full workspace dependency edges for rename.
+pub(crate) fn cargo_config_for_target(full: bool, target: Option<&str>) -> Result<CargoConfig> {
+    let mut config = cargo_config_of(full)?;
+    config.target = target.map(str::to_owned);
+    Ok(config)
+}
+
+#[cfg(test)]
 pub(super) fn load_project_full(path: &Path) -> Result<Loaded> {
-    load_project_with_config(path, full_workspace_cargo_config()?)
+    load_project_for_target(path, true, None)
 }
 
 fn fast_project_cargo_config() -> CargoConfig {
@@ -341,6 +346,12 @@ pub(crate) fn project_workspace(
     };
     let mut workspace = project_workspace_at(path, cargo_config, &metadata_only, &|_| {})
         .context("Failed to load workspace")?;
+    // rust-analyzer can retain a workspace with an unknown target and a
+    // failed data layout. A refactoring request must fail before computing
+    // edits, rather than silently using a host-shaped partial crate graph.
+    if let Some(target) = &cargo_config.target {
+        workspace.target.as_ref().map_err(|error| anyhow::anyhow!("cannot load target {target:?}: {error}"))?;
+    }
     if load_config.load_out_dirs_from_check {
         let scripts = workspace
             .run_build_scripts(&build_scripts_cargo_config(cargo_config), &|_| {})

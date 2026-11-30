@@ -6,6 +6,8 @@
 mod gc_soundness;
 pub mod load_gate;
 mod loader;
+mod target_context;
+use target_context::ContextKey;
 pub(crate) mod mover;
 /// Pricing an LRU capacity at both ends — bytes handed back against the time the
 /// next query pays for them. Measurement only, so it ships with the tests.
@@ -89,6 +91,7 @@ struct TreeChange {
 
 /// Cached project context
 struct ProjectContext {
+    target: Option<String>,
     host: AnalysisHost,
     /// Shared with the queries running on snapshots of `host`, which read it
     /// (file ids ↔ paths) with the slot let go; a refresh writes it after
@@ -252,6 +255,7 @@ impl LoadKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SemanticProjectStatus {
+    pub target: Option<String>,
     pub path: String,
     pub load_kind: String,
 }
@@ -1391,10 +1395,11 @@ fn max_projects_from_env() -> usize {
 /// keeps a garbage collection apart from every analysis in flight, since the
 /// interner sweep is process-wide whatever lock a context has.
 pub(crate) struct SemanticService {
-    registry: Mutex<Registry>,
+    registry: Arc<Mutex<Registry>>,
+    target: Option<String>,
     /// Admits a load only when its measured peak fits the machine; a leaf
     /// lock, taken under a project's slot. See [`load_gate`].
-    gate: load_gate::LoadGate,
+    gate: Arc<load_gate::LoadGate>,
     /// Evict the LRU memos over capacity after each query ([`evict_when_idle`]).
     /// Off only for the capacity sweep (`lru_sweep`), which prices what a
     /// garbage collection evicts and so needs the query to leave its memos.
@@ -1403,7 +1408,7 @@ pub(crate) struct SemanticService {
 
 /// The map of contexts and what orders their eviction. Lock level 2.
 struct Registry {
-    projects: HashMap<PathBuf, Entry>,
+    projects: HashMap<ContextKey, Entry>,
     /// Upper bound on `projects`; `0` disables eviction entirely.
     ///
     /// # The defect this closes
@@ -1435,6 +1440,7 @@ struct Entry {
 /// the registry: a project cleared or evicted meanwhile leaves the map at once,
 /// and its database goes when the last call on it ends.
 struct ProjectSlot {
+    target: Option<String>,
     /// `None` until the first load finishes, and again after a failed load or a
     /// panic inside one. Held to load, refresh and snapshot the context — not
     /// for the query on the snapshot (see [`SemanticService::with_project`]).
@@ -1588,6 +1594,7 @@ const SLOT_FULL: u8 = 2;
 impl ProjectSlot {
     fn empty() -> Self {
         Self {
+            target: None,
             context: Mutex::new(None),
             loaded: AtomicU8::new(SLOT_EMPTY),
             spoiled: AtomicBool::new(false),
@@ -1597,7 +1604,7 @@ impl ProjectSlot {
 
     #[cfg(test)]
     fn holding(context: ProjectContext) -> Self {
-        let slot = Self::empty();
+        let slot = Self { target: context.target.clone(), ..Self::empty() };
         slot.publish(Some(context.load_kind));
         *slot.context.lock().unwrap() = Some(context);
         slot
@@ -1652,7 +1659,7 @@ impl Registry {
     /// just asked a question, whatever its clock says, and evicting it would
     /// throw away a load the moment it finishes. If only such contexts are
     /// left, the cap is exceeded until the next use evicts again.
-    fn evict_to_capacity(&mut self, keep: &Path) -> Vec<Arc<ProjectSlot>> {
+    fn evict_to_capacity(&mut self, keep: &ContextKey) -> Vec<Arc<ProjectSlot>> {
         let mut evicted = Vec::new();
         if self.max_projects == 0 {
             return evicted;
@@ -1662,7 +1669,7 @@ impl Registry {
             let victim = self
                 .projects
                 .iter()
-                .filter(|(path, _)| path.as_path() != keep)
+                .filter(|(path, _)| *path != keep)
                 .filter(|(_, entry)| !matches!(entry.slot.context.try_lock(), Err(TryLockError::WouldBlock)))
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(path, _)| path.clone());
@@ -1680,7 +1687,7 @@ impl Registry {
         evicted
     }
 
-    fn slots(&self) -> Vec<(PathBuf, Arc<ProjectSlot>)> {
+    fn slots(&self) -> Vec<(ContextKey, Arc<ProjectSlot>)> {
         self.projects
             .iter()
             .map(|(path, entry)| (path.clone(), Arc::clone(&entry.slot)))
@@ -1689,7 +1696,7 @@ impl Registry {
 
     /// Remove `path` only if it still maps to `slot`: a clear and a fresh call
     /// may have replaced it while the caller worked.
-    fn remove_if_same(&mut self, path: &Path, slot: &ProjectSlot) -> Option<Entry> {
+    fn remove_if_same(&mut self, path: &ContextKey, slot: &ProjectSlot) -> Option<Entry> {
         let same = self
             .projects
             .get(path)
@@ -1774,9 +1781,10 @@ fn load_into(
     reason: LoadReason,
 ) -> Result<()> {
     tracing::info!(
-        "Loading {:?} IDE for project: {}",
+        "Loading {:?} IDE for project: {} (Cargo target: {:?})",
         requested,
-        canonical.display()
+        canonical.display(),
+        slot.target
     );
     // Its own `mem:` line, so a load is an interval with a project in the log:
     // loads of different projects run side by side since the per-project
@@ -1824,8 +1832,8 @@ fn load_into(
     // beside it.
     let admitted = gate.admit(canonical)?;
     let (host, vfs, layout) = admitted.measure(|| match requested {
-        LoadKind::Fast => loader::load_project(canonical),
-        LoadKind::Full => loader::load_project_full(canonical),
+        LoadKind::Fast => loader::load_project_for_target(canonical, false, slot.target.as_deref()),
+        LoadKind::Full => loader::load_project_for_target(canonical, true, slot.target.as_deref()),
     })?;
     // The one exception to stamping before the load: `cargo metadata` writes
     // the workspace's lockfile itself (creates it, or updates it after a
@@ -1855,6 +1863,7 @@ fn load_into(
     ));
     let exposure = exposure_by_root(host.raw_database());
     *context = Some(ProjectContext {
+        target: slot.target.clone(),
         host,
         vfs: shared_vfs(vfs),
         words: Arc::new(RwLock::new(words)),
@@ -2147,12 +2156,13 @@ impl SemanticService {
     /// environment around it.
     pub(crate) fn with_max_projects(max_projects: usize) -> Self {
         Self {
-            registry: Mutex::new(Registry {
+            registry: Arc::new(Mutex::new(Registry {
                 projects: HashMap::new(),
                 max_projects,
                 clock: 0,
-            }),
-            gate: load_gate::LoadGate::from_install(),
+            })),
+            target: None,
+            gate: Arc::new(load_gate::LoadGate::from_install()),
             evict_after_queries: true,
         }
     }
@@ -2171,7 +2181,7 @@ impl SemanticService {
     #[cfg(test)]
     fn with_gate(gate: load_gate::LoadGate) -> Self {
         let mut service = Self::with_max_projects(max_projects_from_env());
-        service.gate = gate;
+        service.gate = Arc::new(gate);
         service
     }
 
@@ -2195,6 +2205,7 @@ impl SemanticService {
             .projects
             .iter()
             .map(|(path, entry)| SemanticProjectStatus {
+                target: path.target.clone(),
                 path: path.display().to_string(),
                 load_kind: match entry.slot.loaded.load(Ordering::SeqCst) {
                     SLOT_FAST => LoadKind::Fast.as_str(),
@@ -2207,6 +2218,7 @@ impl SemanticService {
         projects.sort_by(|a, b| {
             a.path
                 .cmp(&b.path)
+                .then_with(|| a.target.cmp(&b.target))
                 .then_with(|| a.load_kind.cmp(&b.load_kind))
         });
         SemanticServiceStatus {
@@ -2299,6 +2311,7 @@ impl SemanticService {
         self.insert_context_for_test(
             path.clone(),
             ProjectContext {
+                target: self.target.clone(),
                 host,
                 vfs: shared_vfs(Vfs::default()),
                 words: Arc::default(),
@@ -2321,7 +2334,7 @@ impl SemanticService {
         registry.clock += 1;
         let last_used = registry.clock;
         registry.projects.insert(
-            path,
+            ContextKey::new(&path, self.target.clone()),
             Entry {
                 slot: Arc::new(ProjectSlot::holding(context)),
                 last_used,
@@ -2341,7 +2354,7 @@ impl SemanticService {
             &self
                 .registry()
                 .projects
-                .get(path)
+                .get(&ContextKey::new(path, self.target.clone()))
                 .unwrap_or_else(|| panic!("no context is loaded for {}", path.display()))
                 .slot,
         );
@@ -2390,14 +2403,14 @@ impl SemanticService {
     /// Whether some call holds `path`'s slot right now.
     #[cfg(test)]
     pub(crate) fn slot_is_held_for_test(&self, path: &Path) -> bool {
-        let slot = Arc::clone(&self.registry().projects.get(path).expect("loaded").slot);
+        let slot = Arc::clone(&self.registry().projects.get(&ContextKey::new(path, self.target.clone())).expect("loaded").slot);
         matches!(slot.context.try_lock(), Err(TryLockError::WouldBlock))
     }
 
     /// Projects in the registry, sorted.
     #[cfg(test)]
     pub(crate) fn loaded_paths_for_test(&self) -> Vec<PathBuf> {
-        let mut paths: Vec<_> = self.registry().projects.keys().cloned().collect();
+        let mut paths: Vec<_> = self.registry().projects.keys().map(|key| key.path.clone()).collect();
         paths.sort();
         paths
     }
@@ -2405,9 +2418,13 @@ impl SemanticService {
     pub(crate) fn clear_project(&self, project_path: &Path) -> usize {
         let canonical =
             std::fs::canonicalize(project_path).unwrap_or_else(|_| project_path.to_path_buf());
-        let removed = self.registry().projects.remove(&canonical);
+        let removed: Vec<_> = {
+            let mut registry = self.registry();
+            let keys: Vec<_> = registry.projects.keys().filter(|key| key.path == canonical).cloned().collect();
+            keys.into_iter().filter_map(|key| registry.projects.remove(&key)).collect()
+        };
         // Dropped here, after the registry is let go.
-        usize::from(removed.is_some())
+        removed.len()
     }
 
     /// Evict every loaded analysis's LRU memos over capacity and sweep the type
@@ -2532,7 +2549,7 @@ impl SemanticService {
     ///
     /// The caller holds the analysis gate (shared), as for a query.
     pub(crate) fn refresh_in_background(&self) -> Vec<BackgroundRefresh> {
-        let slots: Vec<(PathBuf, Arc<ProjectSlot>)> = self.registry().slots();
+        let slots: Vec<(ContextKey, Arc<ProjectSlot>)> = self.registry().slots();
         let mut done = Vec::new();
         for (project, slot) in slots {
             let _spoil = SpoilOnPanic(&slot);
@@ -2584,7 +2601,7 @@ impl SemanticService {
                 if primed { "primed" } else { "cancelled by a later refresh" },
                 took.as_secs_f64()
             );
-            done.push(BackgroundRefresh { project, primed, took });
+            done.push(BackgroundRefresh { project: project.path, primed, took });
         }
         done
     }
@@ -2629,7 +2646,7 @@ impl SemanticService {
     /// eviction walks the LRU-capped ingredients once.
     pub(crate) fn build_uses_batch(&self, threads: usize, files_per_thread: usize) -> UsesBatch {
         assert!(threads > 0 && files_per_thread > 0, "a batch has files and threads");
-        let mut slots: Vec<(PathBuf, Arc<ProjectSlot>, u64)> = {
+        let mut slots: Vec<(ContextKey, Arc<ProjectSlot>, u64)> = {
             let registry = self.registry();
             registry
                 .projects
@@ -2696,7 +2713,7 @@ impl SemanticService {
             let slowest = batch.slowest.map(|(file, took)| (path_of(file), took));
             let stored = table.store_batch(generation, batch.done);
             return UsesBatch::Built {
-                project: path,
+                project: path.path,
                 files: files.len(),
                 stored: stored.stored,
                 refused: stored.refused,
@@ -2752,7 +2769,7 @@ impl SemanticService {
                 slots.iter().map(|(path, _)| path.display().to_string()).collect();
             if names.is_empty() { "nothing".to_owned() } else { names.join(", ") }
         };
-        if !slots.iter().any(|(path, _)| *path == canonical) {
+        if !slots.iter().any(|(path, _)| path.path == canonical) {
             anyhow::bail!(
                 "no analysis is loaded for {}; this reports what a live daemon is holding and \
                  will not load a project to answer, because a database built for the question \
@@ -2773,8 +2790,8 @@ impl SemanticService {
             let rows = ingredient_rows(&mut ctx.host);
             weighed += 1;
             salsa_bytes += rows.iter().map(IngredientMemory::bytes).sum::<usize>();
-            if *path == canonical {
-                requested = Some(rows);
+            if path.path == canonical {
+                requested.get_or_insert_with(Vec::new).extend(rows);
             }
         }
         let Some(mut rows) = requested else {
@@ -2787,6 +2804,7 @@ impl SemanticService {
         };
         let process = process_portrait(weighed, salsa_bytes, top);
 
+        rows.sort_by_key(|row| std::cmp::Reverse(row.bytes()));
         let instances = rows.iter().map(|row| row.count).sum();
         let accounted_bytes = rows.iter().map(IngredientMemory::bytes).sum();
         let ingredients = rows.len();
@@ -2816,9 +2834,9 @@ impl SemanticService {
         let clock = registry.clock;
         let entry = registry
             .projects
-            .entry(canonical.to_path_buf())
+            .entry(ContextKey::new(canonical, self.target.clone()))
             .or_insert_with(|| Entry {
-                slot: Arc::new(ProjectSlot::empty()),
+                slot: Arc::new(ProjectSlot { target: self.target.clone(), ..ProjectSlot::empty() }),
                 last_used: clock,
             });
         Arc::clone(&entry.slot)
@@ -2919,6 +2937,7 @@ impl SemanticService {
         requested: LoadKind,
     ) -> Result<MutexGuard<'s, Option<ProjectContext>>> {
         let mut context = slot.lock();
+        let key = ContextKey::new(canonical, slot.target.clone());
         let outcome = bring_up_to_date(&self.gate, slot, &mut context, canonical, requested);
         let evicted = {
             let mut registry = self.registry();
@@ -2928,10 +2947,10 @@ impl SemanticService {
                 Ok(()) => {
                     registry.clock += 1;
                     let clock = registry.clock;
-                    match registry.projects.get_mut(canonical) {
+                    match registry.projects.get_mut(&key) {
                         Some(entry) if std::ptr::eq(Arc::as_ptr(&entry.slot), slot) => {
                             entry.last_used = clock;
-                            registry.evict_to_capacity(canonical)
+                            registry.evict_to_capacity(&key)
                         }
                         // Cleared while this call worked: it still answers, but
                         // the context goes with it rather than back in the map.
@@ -2942,7 +2961,7 @@ impl SemanticService {
                 // and out of the map, so `status` does not show it loading.
                 Err(_) => {
                     if context.is_none() {
-                        registry.remove_if_same(canonical, slot);
+                        registry.remove_if_same(&key, slot);
                     }
                     Vec::new()
                 }
@@ -3210,6 +3229,7 @@ impl SemanticService {
         request: &mover::MoverRequest,
         apply: bool,
     ) -> Result<MoverOutcome> {
+        let canonical = project_path.canonicalize()?;
         let _writer = if apply {
             Some(mover::apply_lock(project_path)
                 .map_err(|error| mover::ApplyFailure::new(format!("{error:#}")))?)
@@ -3223,7 +3243,9 @@ impl SemanticService {
             });
         }
         let result = mover::write_all(&edit);
-        self.finish_mover_apply(project_path, request, edit, result)
+        let outcome = self.finish_mover_apply(project_path, request, edit, result);
+        self.invalidate_other_targets(&canonical);
+        outcome
     }
 
     /// Finish every write outcome, including a partial/rolled-back batch. A
@@ -3356,6 +3378,7 @@ impl SemanticService {
         self.insert_context_for_test(
             canonical.clone(),
             ProjectContext {
+                target: self.target.clone(),
                 host: AnalysisHost::new(None),
                 vfs: shared_vfs(Vfs::default()),
                 words: Arc::default(),

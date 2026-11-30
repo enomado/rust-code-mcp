@@ -273,6 +273,28 @@ Text edits (4):
 
 ### move_item
 
+**Cargo target context:** `find_definition`, `find_references`, `rename_symbol`,
+`move_item`/`item_mv`, `rename_crate`, `mod_mv` and `file_mv` accept optional
+`target`: a Cargo target triple or an absolute target JSON specification path.
+Omit it to follow Cargo configuration (including `build.target`); config changes
+still reload that default context. An explicit host triple overrides an embedded
+workspace default without editing `.cargo/config.toml` or starting another RA
+process. Unknown targets fail before edits are computed or written.
+
+Contexts are keyed by canonical workspace and requested target. They share the
+runtime's admission gate, context limit, GC and workspace writer lock. Loading a
+new target still costs an analysis database. `runtime_status` lists each context's
+`target` (`null` means Cargo default); workspace clear drops all its contexts,
+and workspace memory reports sum their rows. Apply serializes across targets and
+invalidates sibling target contexts before answering, including failed writes.
+
+Target triples do not select Cargo lib/bin identities. Mover paths use Rust
+source spelling (`my_lib::module::item`, `separate_bin::module::item`). Hypergraph
+labels such as `my_lib[lib]` and `separate_bin[bin]` are **not accepted** by mover,
+as with the legacy LSP. A lib and bin with the same name have no explicit mover
+selector yet; do not strip a hypergraph label and assume it selects that target.
+
+
 Move a Rust item (fn, struct, enum, trait, const, static, type alias, …) into another **existing** module, with rust-analyzer's `move_item_to_module` plus source-side declaration checks: resolved references in the loaded Cargo context are rewritten, paths inside the item are re-spelled against its new home, a private neighbour the item uses is widened, and an import is added where a bare reference is left behind. Both ends are named by absolute path, as `use` spells them — there is no cursor, so a script or an agent can call it.
 
 **Writes files only with `apply=true`.** Without it the edit is computed and reported, nothing is written.
@@ -293,6 +315,7 @@ The call is never repeated by the client relay on a new daemon (it writes files)
 | Name | Type | Required | Description |
 |------|------|----------|-------------|
 | `directory` | string | Yes | Project root directory containing Cargo.toml (absolute) |
+| `target` | string | No | Cargo target triple or absolute target JSON path; omitted follows Cargo configuration |
 | `item` | string | Yes | Absolute path of the item: `my_crate::a::foo` |
 | `destination` | string | Yes | Absolute path of an existing module: `my_crate::b` |
 | `apply` | boolean | No | Write the files (default `false`) |

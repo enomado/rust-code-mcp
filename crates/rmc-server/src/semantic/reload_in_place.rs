@@ -134,7 +134,7 @@ fn crate_inputs(db: &ra_ap_ide::RootDatabase, krate: Crate) -> impl PartialEq + 
 pub(super) fn reload_in_place(ctx: &mut ProjectContext, canonical: &Path) -> Result<Reloaded> {
     let mut reloaded = Reloaded::default();
     let started = Instant::now();
-    let cargo_config = loader::cargo_config_of(ctx.load_kind == LoadKind::Full)?;
+    let cargo_config = loader::cargo_config_for_target(ctx.load_kind == LoadKind::Full, ctx.target.as_deref())?;
     let load_config = loader::load_config();
     // The only step that can fail; queries in flight go on meanwhile.
     let workspace = loader::project_workspace(canonical, &cargo_config, &load_config)?;

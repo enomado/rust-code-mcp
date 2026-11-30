@@ -22,6 +22,8 @@ pub(crate) struct FileContentParams {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct FindDefinitionParams {
+    #[schemars(description = "Cargo target triple (or absolute target JSON path). Omit to use Cargo configuration, including build.target. Explicit targets have separate cached analysis contexts; files and the workspace writer lock remain shared.")]
+    pub target: Option<String>,
     #[schemars(description = "Symbol name to find the definition for (function, struct, trait, const, etc.). An item of std or a dependency is named by its path: `std::thread::spawn`.")]
     pub symbol_name: String,
     #[schemars(description = "Project root directory containing Cargo.toml")]
@@ -33,6 +35,8 @@ pub(crate) struct FindDefinitionParams {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct FindReferencesParams {
+    #[schemars(description = "Cargo target triple (or absolute target JSON path). Omit to use Cargo configuration, including build.target. Explicit targets have separate cached analysis contexts; files and the workspace writer lock remain shared.")]
+    pub target: Option<String>,
     #[schemars(description = "Symbol name to find all references for. An item of std or a dependency is named by its path (`std::thread::spawn`); its references are searched in the project's own files.")]
     pub symbol_name: String,
     #[schemars(description = "Project root directory containing Cargo.toml")]
@@ -44,6 +48,8 @@ pub(crate) struct FindReferencesParams {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct RenameSymbolParams {
+    #[schemars(description = "Cargo target triple (or absolute target JSON path). Omit to use Cargo configuration, including build.target. Explicit targets have separate cached analysis contexts; files and the workspace writer lock remain shared.")]
+    pub target: Option<String>,
     #[schemars(description = "Symbol leaf name to rename. Ambiguous names are rejected unless file_path, line, and column select a concrete position.")]
     pub symbol_name: String,
     #[schemars(description = "New name for the symbol (valid Rust identifier)")]
@@ -60,6 +66,8 @@ pub(crate) struct RenameSymbolParams {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct MoveItemParams {
+    #[schemars(description = "Cargo target triple (or absolute target JSON path). Omit to use Cargo configuration, including build.target. Explicit targets have separate cached analysis contexts; files and the workspace writer lock remain shared.")]
+    pub target: Option<String>,
     #[schemars(description = "Project root directory containing Cargo.toml (absolute)")]
     pub directory: String,
     #[schemars(description = "Absolute Rust path of the item to move, as `use` spells it: `my_crate::a::foo`")]
@@ -76,6 +84,8 @@ pub(crate) struct MoveItemParams {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct RenameCrateParams {
+    #[schemars(description = "Cargo target triple (or absolute target JSON path). Omit to use Cargo configuration, including build.target. Explicit targets have separate cached analysis contexts; files and the workspace writer lock remain shared.")]
+    pub target: Option<String>,
     #[schemars(description = "Project root directory containing Cargo.toml (absolute)")]
     pub directory: String,
     #[schemars(description = "Current lib name of the workspace crate, as `use` spells it (`my_crate`, not `my-crate`)")]
@@ -92,6 +102,8 @@ pub(crate) struct RenameCrateParams {
 
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub(crate) struct TransferParams {
+    #[schemars(description = "Cargo target triple (or absolute target JSON path). Omit to use Cargo configuration, including build.target. Explicit targets have separate cached analysis contexts; files and the workspace writer lock remain shared.")]
+    pub target: Option<String>,
     #[schemars(description = "Absolute Cargo workspace directory")]
     pub directory: String,
     #[schemars(description = "Transfers planned together. Paths must be absolute; mod_mv also accepts a Rust module path as source to extract an inline module.")]

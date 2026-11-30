@@ -50,8 +50,14 @@ pub struct SearchToolRouter {
 }
 
 impl SearchToolRouter {
+    fn semantic_on_target(&self, target: Option<&str>) -> Result<std::sync::Arc<crate::semantic::SemanticService>, McpError> {
+        self.runtime.semantic().on_target(target)
+            .map(std::sync::Arc::new)
+            .map_err(|error| McpError::invalid_params(error.to_string(), None))
+    }
+
     async fn transfer(&self, params: TransferParams, modules: bool) -> Result<CallToolResult, McpError> {
-        let semantic = self.runtime.semantic();
+        let semantic = self.semantic_on_target(params.target.as_deref())?;
         crate::tools::endpoints::analysis::mover_with_semantic(
             &semantic, &params.directory,
             crate::semantic::mover::MoverRequest::Transfer(crate::semantic::mover::transfer::Request {
@@ -139,12 +145,13 @@ impl SearchToolRouter {
     async fn find_definition(
         &self,
         Parameters(FindDefinitionParams {
+            target,
             symbol_name,
             directory,
             exact,
         }): Parameters<FindDefinitionParams>,
     ) -> Result<CallToolResult, McpError> {
-        let semantic = self.runtime.semantic();
+        let semantic = self.semantic_on_target(target.as_deref())?;
         crate::tools::endpoints::analysis::find_definition_with_semantic(
             &semantic,
             &symbol_name,
@@ -159,12 +166,13 @@ impl SearchToolRouter {
     async fn find_references(
         &self,
         Parameters(FindReferencesParams {
+            target,
             symbol_name,
             directory,
             exact,
         }): Parameters<FindReferencesParams>,
     ) -> Result<CallToolResult, McpError> {
-        let semantic = self.runtime.semantic();
+        let semantic = self.semantic_on_target(target.as_deref())?;
         crate::tools::endpoints::analysis::find_references_with_semantic(
             &semantic,
             &symbol_name,
@@ -181,6 +189,7 @@ impl SearchToolRouter {
     async fn rename_symbol(
         &self,
         Parameters(RenameSymbolParams {
+            target,
             symbol_name,
             new_name,
             directory,
@@ -189,7 +198,7 @@ impl SearchToolRouter {
             column,
         }): Parameters<RenameSymbolParams>,
     ) -> Result<CallToolResult, McpError> {
-        let semantic = self.runtime.semantic();
+        let semantic = self.semantic_on_target(target.as_deref())?;
         crate::tools::endpoints::analysis::rename_symbol_with_semantic(
             &semantic,
             &symbol_name,
@@ -209,6 +218,7 @@ impl SearchToolRouter {
     async fn move_item(
         &self,
         Parameters(MoveItemParams {
+            target,
             directory,
             item,
             destination,
@@ -216,7 +226,7 @@ impl SearchToolRouter {
             show_edits,
         }): Parameters<MoveItemParams>,
     ) -> Result<CallToolResult, McpError> {
-        let semantic = self.runtime.semantic();
+        let semantic = self.semantic_on_target(target.as_deref())?;
         crate::tools::endpoints::analysis::mover_with_semantic(
             &semantic,
             &directory,
@@ -249,6 +259,7 @@ impl SearchToolRouter {
     async fn rename_crate(
         &self,
         Parameters(RenameCrateParams {
+            target,
             directory,
             crate_name,
             new_name,
@@ -256,7 +267,7 @@ impl SearchToolRouter {
             show_edits,
         }): Parameters<RenameCrateParams>,
     ) -> Result<CallToolResult, McpError> {
-        let semantic = self.runtime.semantic();
+        let semantic = self.semantic_on_target(target.as_deref())?;
         crate::tools::endpoints::analysis::mover_with_semantic(
             &semantic,
             &directory,
